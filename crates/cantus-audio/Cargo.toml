@@ -1,0 +1,16 @@
+[package]
+name = "cantus-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+audiopus.workspace = true
+cantus-protocol = { path = "../cantus-protocol" }
+parking_lot.workspace = true
+rubato.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

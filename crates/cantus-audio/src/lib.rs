@@ -1,0 +1,11 @@
+pub mod decoder;
+pub mod filters;
+pub mod format;
+pub mod player;
+
+pub use decoder::{AudioDecodeError, OpusFrameEncoder, SymphoniaDecoder};
+pub use filters::{DspPluginFactory, FilterChain, PcmFilter};
+pub use format::{
+    CHANNELS, FRAME_DURATION_MS, FRAME_SAMPLES, PcmBuffer, SAMPLE_RATE, SILENCE_OPUS_FRAME,
+};
+pub use player::{AudioPlayer, FrameCounters, PlayerEvent, SharedAudioPlayer};

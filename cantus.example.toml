@@ -1,0 +1,45 @@
+# Cantus Configuration (TOML)
+# Rename this file to `cantus.toml` and adjust as needed.
+
+[server]
+port = 2333
+address = "0.0.0.0"
+
+[cantus.server]
+password = "youshallnotpass"
+playerUpdateInterval = 5
+trackStuckThresholdMs = 10000
+
+[cantus.server.sources]
+http = true
+local = false
+soundcloud = true
+bandcamp = true
+
+# Enable or disable specific audio filters (true = enabled, false = disabled)
+[cantus.server.filters]
+volume = true
+equalizer = true
+karaoke = true
+timescale = true
+tremolo = true
+vibrato = true
+distortion = true
+rotation = true
+channelMix = true
+lowPass = true
+
+# Advanced: IP RoutePlanner / RateLimit configuration (uncomment to enable)
+# [cantus.server.ratelimit]
+# ipBlocks = ["2001:db8::/32"]
+# excludedIps = []
+# strategy = "RotatingNanoSwitch" # Rotating | NanoSwitch | RotatingNanoSwitch | LoadBalance
+# retryLimit = -1
+
+[metrics.prometheus]
+enabled = false
+endpoint = "/metrics"
+
+# Plugins live in `plugins/<name>/` with a `plugin.toml` manifest.
+# For YouTube support, install the `cantus-yt` plugin from:
+#   https://github.com/CantusDev/cantus-yt

@@ -1,0 +1,86 @@
+[package]
+name = "cantus"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "cantus"
+path = "src/lib.rs"
+
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/cantus-protocol",
+    "crates/cantus-audio",
+    "crates/cantus-sources",
+    "crates/cantus-voice",
+    "crates/cantus-plugin-api",
+    "crates/cantus-plugin-host",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+aes-gcm = "0.11"
+async-trait = "0.1"
+audiopus = "0.3.0-rc.0"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
+bytes = "1"
+chacha20poly1305 = "0.11"
+davey = "0.2"
+futures-util = "0.3"
+ipnet = "2"
+libloading = "0.9"
+parking_lot = "0.13"
+prost = "0.14"
+rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+rubato = "5.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.6", features = ["all"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+toml = "1.2"
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tower-http = { version = "0.7", features = ["trace", "cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+cantus-audio = { path = "crates/cantus-audio" }
+cantus-plugin-api = { path = "crates/cantus-plugin-api" }
+cantus-plugin-host = { path = "crates/cantus-plugin-host" }
+cantus-protocol = { path = "crates/cantus-protocol" }
+cantus-sources = { path = "crates/cantus-sources" }
+cantus-voice = { path = "crates/cantus-voice" }
+futures-util.workspace = true
+ipnet.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tokio-tungstenite.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "cantus-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+bytes.workspace = true
+cantus-audio = { path = "../cantus-audio" }
+cantus-protocol = { path = "../cantus-protocol" }
+chacha20poly1305.workspace = true
+davey.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
