@@ -1,5 +1,6 @@
 use crate::dsp_loader::CdylibDspFactory;
 use crate::ipc_client::{IpcPluginHandle, IpcSourceManager, PluginHostError};
+use crate::wasm_client::{WasmPluginHandle, WasmSourceManager};
 use cantus_audio::DspPluginFactory;
 use cantus_plugin_api::proto::{HttpRequest, HttpResponse};
 use cantus_plugin_api::{PluginManifest, PluginRuntime};
@@ -13,8 +14,56 @@ use tracing::{error, info};
 #[derive(Default)]
 pub struct PluginHost {
     ipc_plugins: HashMap<String, Arc<IpcPluginHandle>>,
+    wasm_plugins: HashMap<String, Arc<WasmPluginHandle>>,
     pub dsp_factories: HashMap<String, Arc<dyn DspPluginFactory>>,
     pub plugin_infos: Vec<PluginInfo>,
+}
+
+fn script_interpreter(path: &Path) -> Option<&'static str> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("js" | "mjs" | "cjs") => Some("node"),
+        Some("ts") => Some("bun"),
+        Some("py") => Some("python3"),
+        Some("lua") => Some("lua"),
+        Some("sh") => Some("sh"),
+        _ => None,
+    }
+}
+
+async fn spawn_ipc_plugin(
+    host: &mut PluginHost,
+    source_registry: &mut SourceManagerRegistry,
+    manifest: &PluginManifest,
+    command: &[String],
+    workdir: &Path,
+    plugin_config: Option<&serde_json::Value>,
+) {
+    match IpcPluginHandle::spawn(
+        &manifest.name,
+        command,
+        workdir,
+        &manifest.env,
+        plugin_config,
+    )
+    .await
+    {
+        Ok(handle) => {
+            for src in &handle.handshake.source_names {
+                source_registry.register(Arc::new(IpcSourceManager::new(
+                    src.clone(),
+                    Arc::clone(&handle),
+                )));
+            }
+            host.plugin_infos.push(PluginInfo {
+                name: manifest.name.clone(),
+                version: manifest.version.clone(),
+            });
+            host.ipc_plugins.insert(manifest.name.clone(), handle);
+        }
+        Err(e) => {
+            error!(plugin = %manifest.name, error = %e, "failed to start IPC plugin");
+        }
+    }
 }
 
 impl PluginHost {
@@ -65,33 +114,17 @@ impl PluginHost {
                     working_dir,
                 } => {
                     let workdir = working_dir
-                        .as_ref().map_or_else(|| path.clone(), |w| path.join(w));
-                    match IpcPluginHandle::spawn(
-                        &manifest.name,
+                        .as_ref()
+                        .map_or_else(|| path.clone(), |w| path.join(w));
+                    spawn_ipc_plugin(
+                        &mut host,
+                        source_registry,
+                        &manifest,
                         command,
                         &workdir,
-                        &manifest.env,
                         plugin_configs.get(&manifest.name),
                     )
-                    .await
-                    {
-                        Ok(handle) => {
-                            for src in &handle.handshake.source_names {
-                                source_registry.register(Arc::new(IpcSourceManager::new(
-                                    src.clone(),
-                                    Arc::clone(&handle),
-                                )));
-                            }
-                            host.plugin_infos.push(PluginInfo {
-                                name: manifest.name.clone(),
-                                version: manifest.version.clone(),
-                            });
-                            host.ipc_plugins.insert(manifest.name.clone(), handle);
-                        }
-                        Err(e) => {
-                            error!(plugin = %manifest.name, error = %e, "failed to start IPC plugin");
-                        }
-                    }
+                    .await;
                 }
                 PluginRuntime::DspCdylib { library } => {
                     let lib_path = path.join(library);
@@ -111,27 +144,51 @@ impl PluginHost {
                 }
                 PluginRuntime::Wasm { module } => {
                     let wasm_path = path.join(module);
-                    if wasm_path.exists() {
-                        info!(plugin = %manifest.name, path = %wasm_path.display(), "registered Wasm plugin");
-                        host.plugin_infos.push(PluginInfo {
-                            name: manifest.name.clone(),
-                            version: manifest.version.clone(),
-                        });
-                    } else {
-                        error!(plugin = %manifest.name, path = %wasm_path.display(), "Wasm module not found");
+                    match WasmPluginHandle::load(
+                        &manifest.name,
+                        &wasm_path,
+                        plugin_configs.get(&manifest.name),
+                    )
+                    .await
+                    {
+                        Ok(handle) => {
+                            for src in &handle.handshake.source_names {
+                                source_registry.register(Arc::new(WasmSourceManager::new(
+                                    src.clone(),
+                                    Arc::clone(&handle),
+                                )));
+                            }
+                            host.plugin_infos.push(PluginInfo {
+                                name: manifest.name.clone(),
+                                version: manifest.version.clone(),
+                            });
+                            host.wasm_plugins.insert(manifest.name.clone(), handle);
+                        }
+                        Err(e) => {
+                            error!(plugin = %manifest.name, path = %wasm_path.display(), error = %e, "failed to load Wasm plugin");
+                        }
                     }
                 }
                 PluginRuntime::Script { entry } => {
                     let script_path = path.join(entry);
-                    if script_path.exists() {
-                        info!(plugin = %manifest.name, path = %script_path.display(), "registered Script plugin");
-                        host.plugin_infos.push(PluginInfo {
-                            name: manifest.name.clone(),
-                            version: manifest.version.clone(),
-                        });
-                    } else {
+                    if !script_path.exists() {
                         error!(plugin = %manifest.name, path = %script_path.display(), "Script entry not found");
+                        continue;
                     }
+                    let Some(interp) = script_interpreter(&script_path) else {
+                        error!(plugin = %manifest.name, path = %script_path.display(), "unsupported script extension");
+                        continue;
+                    };
+                    let cmd = vec![interp.to_string(), entry.clone()];
+                    spawn_ipc_plugin(
+                        &mut host,
+                        source_registry,
+                        &manifest,
+                        &cmd,
+                        &path,
+                        plugin_configs.get(&manifest.name),
+                    )
+                    .await;
                 }
             }
         }
@@ -140,13 +197,16 @@ impl PluginHost {
     }
 
     pub async fn dispatch_event(&self, message: &Message) {
-        if self.ipc_plugins.is_empty() {
+        if self.ipc_plugins.is_empty() && self.wasm_plugins.is_empty() {
             return;
         }
         let Ok(json) = serde_json::to_string(message) else {
             return;
         };
         for plugin in self.ipc_plugins.values() {
+            plugin.on_event(json.clone()).await;
+        }
+        for plugin in self.wasm_plugins.values() {
             plugin.on_event(json.clone()).await;
         }
     }
@@ -156,7 +216,26 @@ impl PluginHost {
         plugin_name: &str,
         req: HttpRequest,
     ) -> Option<Result<HttpResponse, PluginHostError>> {
-        let plugin = self.ipc_plugins.get(plugin_name)?;
-        Some(plugin.handle_http(req).await)
+        if let Some(plugin) = self.ipc_plugins.get(plugin_name) {
+            return Some(plugin.handle_http(req).await);
+        }
+        if let Some(plugin) = self.wasm_plugins.get(plugin_name) {
+            return Some(plugin.handle_http(req).await);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_interpreter_mapping() {
+        assert_eq!(script_interpreter(Path::new("plugin.js")), Some("node"));
+        assert_eq!(script_interpreter(Path::new("plugin.ts")), Some("bun"));
+        assert_eq!(script_interpreter(Path::new("plugin.py")), Some("python3"));
+        assert_eq!(script_interpreter(Path::new("plugin.lua")), Some("lua"));
+        assert_eq!(script_interpreter(Path::new("plugin.txt")), None);
     }
 }

@@ -1,0 +1,5 @@
+[env]
+# audiopus_sys vendors an old Opus CMakeLists.txt (cmake_minimum_required
+# below 3.5). CMake 4.x refuses to configure it without lowering the policy
+# floor, which otherwise breaks `cargo build` on Windows.
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

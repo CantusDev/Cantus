@@ -184,7 +184,7 @@ fn ensure_track_encoded(track: &mut Track) -> Result<(), SourceError> {
     Ok(())
 }
 
-fn ensure_load_result_encoded(result: &mut LoadResult) -> Result<(), SourceError> {
+pub(crate) fn ensure_load_result_encoded(result: &mut LoadResult) -> Result<(), SourceError> {
     match result {
         LoadResult::Track(track) => ensure_track_encoded(track),
         LoadResult::Search(tracks) => tracks.iter_mut().try_for_each(ensure_track_encoded),
@@ -193,6 +193,73 @@ fn ensure_load_result_encoded(result: &mut LoadResult) -> Result<(), SourceError
         }
         LoadResult::Empty(_) | LoadResult::Error(_) => Ok(()),
     }
+}
+
+pub(crate) async fn fetch_audio_stream(
+    http: &reqwest::Client,
+    identifier: &str,
+    resp: &Value,
+) -> Result<OpenedAudioStream, SourceError> {
+    let url = resp
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| SourceError::Internal("plugin open_stream missing url".into()))?;
+    let hint_ext = resp
+        .get("hint_ext")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let mut req = http.get(url);
+    if let Some(hdrs) = resp.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in hdrs {
+            if let Some(val) = v.as_str() {
+                req = req.header(k.as_str(), val);
+            }
+        }
+    } else if url.contains("googlevideo.com") {
+        req = req
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/");
+    }
+    let mut http_resp = req
+        .send()
+        .await
+        .map_err(|e| SourceError::Http(format!("stream request failed: {e}")))?;
+    if http_resp.status() == reqwest::StatusCode::FORBIDDEN {
+        let mut retry_req = http.get(url).header(reqwest::header::RANGE, "bytes=0-");
+        if let Some(hdrs) = resp.get("headers").and_then(|v| v.as_object()) {
+            for (k, v) in hdrs {
+                if let Some(val) = v.as_str() {
+                    retry_req = retry_req.header(k.as_str(), val);
+                }
+            }
+        }
+        if let Ok(r2) = retry_req.send().await {
+            http_resp = r2;
+        }
+    }
+    if !http_resp.status().is_success() {
+        let status = http_resp.status();
+        let err_body = http_resp.text().await.unwrap_or_default();
+        let preview: String = err_body.chars().take(200).collect();
+        tracing::error!(
+            identifier = %identifier,
+            status = %status,
+            url_prefix = %url.chars().take(90).collect::<String>(),
+            body_preview = %preview,
+            "plugin stream HTTP failure"
+        );
+        return Err(SourceError::Http(format!("HTTP {status} ({preview})")));
+    }
+    let bytes = http_resp
+        .bytes()
+        .await
+        .map_err(|e| SourceError::Http(e.to_string()))?;
+
+    Ok(OpenedAudioStream {
+        source: Box::new(Cursor::new(bytes.to_vec())),
+        hint_ext,
+    })
 }
 
 #[async_trait]
@@ -233,66 +300,7 @@ impl SourceManager for IpcSourceManager {
                 .await
                 .map_err(|e| SourceError::Internal(e.to_string()))?
         };
-        let url = resp
-            .get("url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| SourceError::Internal("plugin open_stream missing url".into()))?;
-        let hint_ext = resp
-            .get("hint_ext")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-
-        let mut req = self.http.get(url);
-        if let Some(hdrs) = resp.get("headers").and_then(|v| v.as_object()) {
-            for (k, v) in hdrs {
-                if let Some(val) = v.as_str() {
-                    req = req.header(k.as_str(), val);
-                }
-            }
-        } else if url.contains("googlevideo.com") {
-            req = req
-                .header("Origin", "https://www.youtube.com")
-                .header("Referer", "https://www.youtube.com/");
-        }
-        let mut http_resp = req
-            .send()
-            .await
-            .map_err(|e| SourceError::Http(format!("stream request failed: {e}")))?;
-        if http_resp.status() == reqwest::StatusCode::FORBIDDEN {
-            let mut retry_req = self.http.get(url).header(reqwest::header::RANGE, "bytes=0-");
-            if let Some(hdrs) = resp.get("headers").and_then(|v| v.as_object()) {
-                for (k, v) in hdrs {
-                    if let Some(val) = v.as_str() {
-                        retry_req = retry_req.header(k.as_str(), val);
-                    }
-                }
-            }
-            if let Ok(r2) = retry_req.send().await {
-                http_resp = r2;
-            }
-        }
-        if !http_resp.status().is_success() {
-            let status = http_resp.status();
-            let err_body = http_resp.text().await.unwrap_or_default();
-            let preview: String = err_body.chars().take(200).collect();
-            tracing::error!(
-                identifier = %track.identifier,
-                status = %status,
-                url_prefix = %url.chars().take(90).collect::<String>(),
-                body_preview = %preview,
-                "IPC plugin stream HTTP failure"
-            );
-            return Err(SourceError::Http(format!("HTTP {status} ({preview})")));
-        }
-        let bytes = http_resp
-            .bytes()
-            .await
-            .map_err(|e| SourceError::Http(e.to_string()))?;
-
-        Ok(OpenedAudioStream {
-            source: Box::new(Cursor::new(bytes.to_vec())),
-            hint_ext,
-        })
+        fetch_audio_stream(&self.http, &track.identifier, &resp).await
     }
 }
 
