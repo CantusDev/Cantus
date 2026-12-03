@@ -51,6 +51,12 @@ impl IpcPluginHandle {
             .split_first()
             .ok_or_else(|| PluginHostError::Plugin("empty plugin command".into()))?;
 
+        let working_dir = if working_dir.is_absolute() {
+            working_dir.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(working_dir)
+        };
+
         let prog_path = Path::new(prog);
         let program = if prog_path.is_relative() && (prog.contains('/') || prog.contains('\\')) {
             working_dir.join(prog_path)
