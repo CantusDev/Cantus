@@ -1,11 +1,11 @@
-use crate::ipc_client::{PluginHostError, ensure_load_result_encoded, fetch_audio_stream};
+use crate::ipc_client::{PluginHostError, ensure_load_result_encoded, resolve_open_stream};
 use async_trait::async_trait;
 use cantus_plugin_api::proto::{HandshakeResponse, HttpRequest, HttpResponse};
 use cantus_protocol::{DecodedTrackData, LoadResult, Message};
-use cantus_sources::{OpenedAudioStream, SourceError, SourceManager};
+use cantus_sources::{OpenedAudioStream, SourceError, SourceManager, SourceManagerRegistry};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
 use wasmi::{Caller, Engine, Instance, Linker, Module, Store};
 
@@ -237,15 +237,21 @@ pub struct WasmSourceManager {
     name: String,
     handle: Arc<WasmPluginHandle>,
     http: reqwest::Client,
+    mirror_registry: Arc<OnceLock<Arc<SourceManagerRegistry>>>,
 }
 
 impl WasmSourceManager {
     #[must_use]
-    pub fn new(name: String, handle: Arc<WasmPluginHandle>) -> Self {
+    pub fn new(
+        name: String,
+        handle: Arc<WasmPluginHandle>,
+        mirror_registry: Arc<OnceLock<Arc<SourceManagerRegistry>>>,
+    ) -> Self {
         Self {
             name,
             handle,
             http: reqwest::Client::new(),
+            mirror_registry,
         }
     }
 }
@@ -279,7 +285,11 @@ impl SourceManager for WasmSourceManager {
             "method": "open_stream",
             "params": {
                 "identifier": track.identifier,
-                "uri": track.uri
+                "uri": track.uri,
+                "title": track.title,
+                "author": track.author,
+                "isrc": track.isrc,
+                "length": track.length
             }
         });
         let resp = self
@@ -287,7 +297,7 @@ impl SourceManager for WasmSourceManager {
             .rpc_call(&req)
             .await
             .map_err(|e| SourceError::Internal(e.to_string()))?;
-        fetch_audio_stream(&self.http, &track.identifier, &resp).await
+        resolve_open_stream(&self.http, &self.mirror_registry, &track.identifier, &resp).await
     }
 }
 

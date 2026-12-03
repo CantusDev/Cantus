@@ -164,10 +164,13 @@ async fn main() {
     let (player_events_tx, player_events_rx) = mpsc::unbounded_channel::<PlayerEvent>();
     let (voice_events_tx, voice_events_rx) = mpsc::unbounded_channel::<VoiceEvent>();
 
+    let sources = Arc::new(sources);
+    plugin_host.set_mirror_registry(Arc::clone(&sources));
+
     let state = Arc::new(state::AppState {
         config: cfg.clone(),
         sessions: RwLock::new(HashMap::new()),
-        sources: Arc::new(sources),
+        sources,
         route_planner,
         plugin_host: Arc::new(plugin_host),
         player_events_tx,

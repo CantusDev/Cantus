@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 cantus-audio = { path = "../cantus-audio" }
 cantus-plugin-api = { path = "../cantus-plugin-api" }
 cantus-protocol = { path = "../cantus-protocol" }

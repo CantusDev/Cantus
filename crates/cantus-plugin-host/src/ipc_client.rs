@@ -2,13 +2,13 @@ use async_trait::async_trait;
 use cantus_plugin_api::proto::{HandshakeResponse, HttpRequest, HttpResponse};
 use cantus_protocol::track_codec::TRACK_INFO_VERSION;
 use cantus_protocol::{DecodedTrackData, LoadResult, Message, Track};
-use cantus_sources::{OpenedAudioStream, SourceError, SourceManager};
+use cantus_sources::{OpenedAudioStream, SourceError, SourceManager, SourceManagerRegistry};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -51,15 +51,11 @@ impl IpcPluginHandle {
             .split_first()
             .ok_or_else(|| PluginHostError::Plugin("empty plugin command".into()))?;
 
-        let working_dir = if working_dir.is_absolute() {
-            working_dir.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(working_dir)
-        };
-
+        let abs_workdir =
+            std::fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
         let prog_path = Path::new(prog);
         let program = if prog_path.is_relative() && (prog.contains('/') || prog.contains('\\')) {
-            working_dir.join(prog_path)
+            abs_workdir.join(prog_path)
         } else {
             prog_path.to_path_buf()
         };
@@ -153,15 +149,21 @@ pub struct IpcSourceManager {
     name: String,
     handle: Arc<IpcPluginHandle>,
     http: reqwest::Client,
+    mirror_registry: Arc<OnceLock<Arc<SourceManagerRegistry>>>,
 }
 
 impl IpcSourceManager {
     #[must_use]
-    pub fn new(name: String, handle: Arc<IpcPluginHandle>) -> Self {
+    pub fn new(
+        name: String,
+        handle: Arc<IpcPluginHandle>,
+        mirror_registry: Arc<OnceLock<Arc<SourceManagerRegistry>>>,
+    ) -> Self {
         Self {
             name,
             handle,
             http: reqwest::Client::new(),
+            mirror_registry,
         }
     }
 }
@@ -206,14 +208,26 @@ pub(crate) async fn fetch_audio_stream(
     identifier: &str,
     resp: &Value,
 ) -> Result<OpenedAudioStream, SourceError> {
-    let url = resp
-        .get("url")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| SourceError::Internal("plugin open_stream missing url".into()))?;
     let hint_ext = resp
         .get("hint_ext")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+
+    if let Some(b64) = resp.get("bytes_base64").and_then(|v| v.as_str()) {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| SourceError::Internal(format!("invalid bytes_base64: {e}")))?;
+        return Ok(OpenedAudioStream {
+            source: Box::new(Cursor::new(bytes)),
+            hint_ext,
+        });
+    }
+
+    let url = resp
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| SourceError::Internal("plugin open_stream missing url".into()))?;
 
     let mut req = http.get(url);
     if let Some(hdrs) = resp.get("headers").and_then(|v| v.as_object()) {
@@ -268,6 +282,63 @@ pub(crate) async fn fetch_audio_stream(
     })
 }
 
+fn decoded_from_track(track: &Track) -> Result<DecodedTrackData, SourceError> {
+    if !track.encoded.trim().is_empty() {
+        return DecodedTrackData::decode_base64(&track.encoded)
+            .map_err(|e| SourceError::Internal(e.to_string()));
+    }
+    Ok(DecodedTrackData {
+        version: TRACK_INFO_VERSION,
+        title: track.info.title.clone(),
+        author: track.info.author.clone(),
+        length: track.info.length,
+        identifier: track.info.identifier.clone(),
+        is_stream: track.info.is_stream,
+        uri: track.info.uri.clone(),
+        artwork_url: track.info.artwork_url.clone(),
+        isrc: track.info.isrc.clone(),
+        source_name: track.info.source_name.clone(),
+        source_details: Vec::new(),
+        position: track.info.position,
+    })
+}
+
+pub(crate) async fn resolve_open_stream(
+    http: &reqwest::Client,
+    mirror_registry: &OnceLock<Arc<SourceManagerRegistry>>,
+    identifier: &str,
+    resp: &Value,
+) -> Result<OpenedAudioStream, SourceError> {
+    if let Some(mirror_val) = resp.get("mirror") {
+        let registry = mirror_registry
+            .get()
+            .ok_or_else(|| SourceError::Internal("mirror registry not initialized".into()))?;
+        let queries: Vec<&str> = match mirror_val {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        for query in queries {
+            let loaded = Box::pin(registry.load_item(query)).await;
+            let track = match loaded {
+                LoadResult::Track(t) => Some(t),
+                LoadResult::Search(mut list) | LoadResult::Playlist(cantus_protocol::Playlist { tracks: mut list, .. }) => {
+                    if list.is_empty() { None } else { Some(list.swap_remove(0)) }
+                }
+                LoadResult::Empty(_) | LoadResult::Error(_) => None,
+            };
+            if let Some(t) = track {
+                let decoded = decoded_from_track(&t)?;
+                if let Ok(stream) = Box::pin(registry.open_stream(&decoded)).await {
+                    return Ok(stream);
+                }
+            }
+        }
+        return Err(SourceError::Internal("no mirror provider matched track".into()));
+    }
+    fetch_audio_stream(http, identifier, resp).await
+}
+
 #[async_trait]
 impl SourceManager for IpcSourceManager {
     fn source_name(&self) -> &str {
@@ -297,7 +368,11 @@ impl SourceManager for IpcSourceManager {
             "method": "open_stream",
             "params": {
                 "identifier": track.identifier,
-                "uri": track.uri
+                "uri": track.uri,
+                "title": track.title,
+                "author": track.author,
+                "isrc": track.isrc,
+                "length": track.length
             }
         });
         let resp = {
@@ -306,7 +381,7 @@ impl SourceManager for IpcSourceManager {
                 .await
                 .map_err(|e| SourceError::Internal(e.to_string()))?
         };
-        fetch_audio_stream(&self.http, &track.identifier, &resp).await
+        resolve_open_stream(&self.http, &self.mirror_registry, &track.identifier, &resp).await
     }
 }
 

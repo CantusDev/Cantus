@@ -8,15 +8,22 @@ use cantus_protocol::{Message, PluginInfo};
 use cantus_sources::SourceManagerRegistry;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tracing::{error, info};
 
 #[derive(Default)]
 pub struct PluginHost {
     ipc_plugins: HashMap<String, Arc<IpcPluginHandle>>,
     wasm_plugins: HashMap<String, Arc<WasmPluginHandle>>,
+    mirror_registry: Arc<OnceLock<Arc<SourceManagerRegistry>>>,
     pub dsp_factories: HashMap<String, Arc<dyn DspPluginFactory>>,
     pub plugin_infos: Vec<PluginInfo>,
+}
+
+impl PluginHost {
+    pub fn set_mirror_registry(&self, registry: Arc<SourceManagerRegistry>) {
+        let _ = self.mirror_registry.set(registry);
+    }
 }
 
 fn script_interpreter(path: &Path) -> Option<&'static str> {
@@ -52,6 +59,7 @@ async fn spawn_ipc_plugin(
                 source_registry.register(Arc::new(IpcSourceManager::new(
                     src.clone(),
                     Arc::clone(&handle),
+                    Arc::clone(&host.mirror_registry),
                 )));
             }
             host.plugin_infos.push(PluginInfo {
@@ -156,6 +164,7 @@ impl PluginHost {
                                 source_registry.register(Arc::new(WasmSourceManager::new(
                                     src.clone(),
                                     Arc::clone(&handle),
+                                    Arc::clone(&host.mirror_registry),
                                 )));
                             }
                             host.plugin_infos.push(PluginInfo {
