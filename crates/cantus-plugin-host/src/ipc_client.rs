@@ -51,7 +51,14 @@ impl IpcPluginHandle {
             .split_first()
             .ok_or_else(|| PluginHostError::Plugin("empty plugin command".into()))?;
 
-        let mut cmd = Command::new(prog);
+        let prog_path = Path::new(prog);
+        let program = if prog_path.is_relative() && (prog.contains('/') || prog.contains('\\')) {
+            working_dir.join(prog_path)
+        } else {
+            prog_path.to_path_buf()
+        };
+
+        let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(working_dir)
             .envs(env)
