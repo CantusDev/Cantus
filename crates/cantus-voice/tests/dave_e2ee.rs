@@ -16,7 +16,7 @@ fn dave_manager_emits_key_package_on_v1_session_description() {
             assert_eq!(bytes[0], 26); // OP 26: dave_mls_key_package
             assert!(bytes.len() > 32);
         }
-        other => panic!("expected OP 26 Binary frame, got {other:?}"),
+        other @ DaveOutgoing::Json(_) => panic!("expected OP 26 Binary frame, got {other:?}"),
     }
 }
 
@@ -37,7 +37,7 @@ fn dave_manager_handles_downgrade_transition_and_silence_passthrough() {
             assert!(json.contains(r#""op":23"#));
             assert!(json.contains(r#""transition_id":42"#));
         }
-        other => panic!("expected OP 23 Json, got {other:?}"),
+        other @ DaveOutgoing::Binary(_) => panic!("expected OP 23 Json, got {other:?}"),
     }
 
     mgr.on_execute_transition(42);

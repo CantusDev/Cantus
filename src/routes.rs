@@ -10,8 +10,8 @@ use axum::{Json, Router, middleware};
 use cantus_plugin_api::proto::HttpRequest as PluginHttpRequest;
 use cantus_protocol::{
     DecodedTrackData, ErrorResponse, Git, Info, LoadResult, Message, Omissible, Player,
-    PlayerUpdate, RoutePlannerFreeAddress, Session, SessionUpdate, Track, TrackInfo, Version,
-    VoiceState,
+    PlayerUpdate, RoutePlannerFreeAddress, SearchType, Session, SessionUpdate, Track, TrackInfo,
+    Version, VoiceState,
 };
 use cantus_voice::VoiceConnection;
 use futures_util::{SinkExt, StreamExt};
@@ -31,6 +31,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v4/info", get(get_info))
         .route("/v4/stats", get(get_stats))
         .route("/v4/loadtracks", get(load_tracks))
+        .route("/v4/loadsearch", get(load_search))
+        .route("/v4/lyrics", get(get_lyrics))
+        .route(
+            "/v4/sessions/{session_id}/players/{guild_id}/track/lyrics",
+            get(get_player_lyrics),
+        )
         .route("/v4/decodetrack", get(decode_track))
         .route("/v4/decodetracks", post(decode_tracks))
         .route("/v4/sessions/{session_id}", patch(update_session))
@@ -159,6 +165,116 @@ async fn load_tracks(
     let res = state.sources.load_item(&q.identifier).await;
     info!(identifier = %q.identifier, "loadtracks request completed");
     Json(res)
+}
+
+#[derive(Deserialize)]
+struct LoadSearchQuery {
+    query: String,
+    #[serde(default)]
+    types: Option<String>,
+}
+
+async fn load_search(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LoadSearchQuery>,
+) -> Result<Response, ApiError> {
+    let types: Vec<SearchType> = q
+        .types
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(SearchType::from_name)
+        .collect();
+
+    match state.sources.load_search(&q.query, &types).await {
+        Ok(Some(res)) => {
+            info!(query = %q.query, "loadsearch request completed");
+            Ok((StatusCode::OK, Json(res)).into_response())
+        }
+        Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(err) => Err(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &err.to_string(),
+            "/v4/loadsearch",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LyricsQuery {
+    track: String,
+    #[serde(default)]
+    skip_track_source: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlayerLyricsQuery {
+    #[serde(default)]
+    skip_track_source: bool,
+}
+
+async fn get_lyrics(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LyricsQuery>,
+) -> Result<Response, ApiError> {
+    let decoded = DecodedTrackData::decode_base64(&q.track)
+        .map_err(|e| json_error(StatusCode::BAD_REQUEST, &e.to_string(), "/v4/lyrics"))?;
+    match state
+        .sources
+        .load_lyrics(&decoded, q.skip_track_source)
+        .await
+    {
+        Ok(Some(lyrics)) => Ok((StatusCode::OK, Json(lyrics)).into_response()),
+        Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(err) => Err(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &err.to_string(),
+            "/v4/lyrics",
+        )),
+    }
+}
+
+async fn get_player_lyrics(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, guild_id)): Path<(String, String)>,
+    Query(q): Query<PlayerLyricsQuery>,
+) -> Result<Response, ApiError> {
+    let path = format!("/v4/sessions/{session_id}/players/{guild_id}/track/lyrics");
+    let track = {
+        let sessions = state.sessions.read();
+        let session = sessions
+            .get(&session_id)
+            .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found", &path))?;
+        let session_guard = session.lock();
+        let player = session_guard
+            .players
+            .get(&guild_id)
+            .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Player not found", &path))?;
+        let audio = Arc::clone(&player.audio);
+        drop(session_guard);
+        drop(sessions);
+        audio
+            .lock()
+            .current_track()
+            .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "No track playing", &path))?
+    };
+    let decoded = DecodedTrackData::decode_base64(&track.encoded)
+        .map_err(|e| json_error(StatusCode::BAD_REQUEST, &e.to_string(), &path))?;
+    match state
+        .sources
+        .load_lyrics(&decoded, q.skip_track_source)
+        .await
+    {
+        Ok(Some(lyrics)) => Ok((StatusCode::OK, Json(lyrics)).into_response()),
+        Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(err) => Err(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &err.to_string(),
+            &path,
+        )),
+    }
 }
 
 #[derive(Deserialize)]

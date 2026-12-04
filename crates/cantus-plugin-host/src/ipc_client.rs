@@ -383,6 +383,33 @@ impl SourceManager for IpcSourceManager {
         };
         resolve_open_stream(&self.http, &self.mirror_registry, &track.identifier, &resp).await
     }
+
+    async fn load_lyrics(
+        &self,
+        track: &DecodedTrackData,
+    ) -> Result<Option<cantus_protocol::Lyrics>, SourceError> {
+        let req = json!({
+            "method": "load_lyrics",
+            "params": {
+                "identifier": track.identifier,
+                "uri": track.uri,
+                "title": track.title,
+                "author": track.author,
+                "isrc": track.isrc,
+                "length": track.length,
+                "sourceName": track.source_name
+            }
+        });
+        let resp = {
+            let mut io = self.handle.io.lock().await;
+            match IpcPluginHandle::rpc_call(&mut io, &req).await {
+                Ok(val) => val,
+                Err(e) if e.to_string().contains("unknown method") => return Ok(None),
+                Err(e) => return Err(SourceError::Internal(e.to_string())),
+            }
+        };
+        serde_json::from_value(resp).map_err(|e| SourceError::Internal(e.to_string()))
+    }
 }
 
 #[cfg(test)]

@@ -89,8 +89,8 @@ fn websocket_message_roundtrip() {
                 artwork_url: None,
                 isrc: None,
             },
-            plugin_info: Default::default(),
-            user_data: Default::default(),
+            plugin_info: serde_json::Map::default(),
+            user_data: serde_json::Map::default(),
         },
         reason: AudioTrackEndReason::Finished,
     }));

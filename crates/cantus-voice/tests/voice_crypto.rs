@@ -40,9 +40,9 @@ fn rtp_seal_aes_and_xchacha_produce_valid_packets() {
 
 #[test]
 fn ip_discovery_roundtrip() {
-    let mut pkt = build_ip_discovery_packet(0x11223344);
+    let mut pkt = build_ip_discovery_packet(0x1122_3344);
     assert_eq!(&pkt[0..2], &1u16.to_be_bytes());
-    assert_eq!(&pkt[4..8], &0x11223344u32.to_be_bytes());
+    assert_eq!(&pkt[4..8], &0x1122_3344_u32.to_be_bytes());
 
     let ip = b"203.0.113.5";
     pkt[8..8 + ip.len()].copy_from_slice(ip);

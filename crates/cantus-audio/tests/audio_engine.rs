@@ -11,10 +11,10 @@ use std::io::Cursor;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-fn make_sine_wav(freq_hz: f32, duration_ms: u32) -> Vec<u8> {
-    let num_samples = (SAMPLE_RATE * duration_ms / 1000) as usize;
-    let data_size = (num_samples * 2 * 2) as u32;
-    let mut buf = Vec::with_capacity(44 + data_size as usize);
+fn make_sine_wav(freq_hz: u32, duration_ms: u32) -> Vec<u8> {
+    let num_samples = usize::try_from(SAMPLE_RATE * duration_ms / 1000).unwrap();
+    let data_size = u32::try_from(num_samples * 2 * 2).unwrap();
+    let mut buf = Vec::with_capacity(44 + usize::try_from(data_size).unwrap());
     buf.extend_from_slice(b"RIFF");
     buf.extend_from_slice(&(36 + data_size).to_le_bytes());
     buf.extend_from_slice(b"WAVEfmt ");
@@ -28,9 +28,11 @@ fn make_sine_wav(freq_hz: f32, duration_ms: u32) -> Vec<u8> {
     buf.extend_from_slice(b"data");
     buf.extend_from_slice(&data_size.to_le_bytes());
 
+    let period = usize::try_from((SAMPLE_RATE / freq_hz.max(1)).max(2)).unwrap();
     for i in 0..num_samples {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let sample = ((t * freq_hz * std::f32::consts::TAU).sin() * 16000.0) as i16;
+        let phase = i32::try_from(i % period).unwrap();
+        let period_i32 = i32::try_from(period).unwrap();
+        let sample = i16::try_from((phase * 16000 / period_i32) - 8000).unwrap();
         buf.extend_from_slice(&sample.to_le_bytes());
         buf.extend_from_slice(&sample.to_le_bytes());
     }
@@ -67,7 +69,7 @@ fn all_ten_filters_process_without_nan_or_panic() {
 
     let mut pcm = PcmBuffer::zeroed(FRAME_SAMPLES);
     for i in 0..FRAME_SAMPLES {
-        let s = (i as f32 * 0.05).sin() * 0.5;
+        let s = (f32::from(u16::try_from(i).unwrap()) * 0.05).sin() * 0.5;
         pcm.channels[0][i] = s;
         pcm.channels[1][i] = s;
     }
@@ -79,7 +81,7 @@ fn all_ten_filters_process_without_nan_or_panic() {
 
 #[test]
 fn wav_decode_and_opus_encode_pipeline() {
-    let wav = make_sine_wav(440.0, 100);
+    let wav = make_sine_wav(440, 100);
     let mut decoder = SymphoniaDecoder::open(Box::new(Cursor::new(wav)), Some("wav")).unwrap();
     let mut encoder = OpusFrameEncoder::new().unwrap();
     let mut pcm = PcmBuffer::with_capacity(FRAME_SAMPLES);
@@ -96,7 +98,7 @@ fn wav_decode_and_opus_encode_pipeline() {
 
 #[test]
 fn audio_player_lifecycle_emits_start_and_end() {
-    let wav = make_sine_wav(440.0, 60);
+    let wav = make_sine_wav(440, 60);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut player = AudioPlayer::new("999".into(), Arc::new(HashMap::new()), tx, 5000).unwrap();
 
@@ -115,8 +117,8 @@ fn audio_player_lifecycle_emits_start_and_end() {
             artwork_url: None,
             isrc: None,
         },
-        plugin_info: Default::default(),
-        user_data: Default::default(),
+        plugin_info: serde_json::Map::default(),
+        user_data: serde_json::Map::default(),
     };
 
     player

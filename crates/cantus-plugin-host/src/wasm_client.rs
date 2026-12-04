@@ -25,12 +25,12 @@ pub struct WasmPluginHandle {
     runtime: Mutex<(Store<WasmState>, Instance)>,
 }
 
-fn pack_ptr_len(ptr: i32, len: usize) -> i64 {
-    (((ptr as u32) as u64) << 32 | (len as u32) as u64) as i64
+const fn pack_ptr_len(ptr: i32, len: i32) -> i64 {
+    ((ptr.cast_unsigned() as u64) << 32 | (len.cast_unsigned() as u64)).cast_signed()
 }
 
-fn unpack_ptr_len(packed: i64) -> (usize, usize) {
-    let raw = packed as u64;
+const fn unpack_ptr_len(packed: i64) -> (usize, usize) {
+    let raw = packed.cast_unsigned();
     let ptr = (raw >> 32) as u32 as usize;
     let len = (raw & 0xFFFF_FFFF) as u32 as usize;
     (ptr, len)
@@ -38,7 +38,7 @@ fn unpack_ptr_len(packed: i64) -> (usize, usize) {
 
 fn write_guest_bytes(
     store: &mut Store<WasmState>,
-    instance: &Instance,
+    instance: Instance,
     bytes: &[u8],
 ) -> Result<(i32, i32), PluginHostError> {
     let alloc = instance
@@ -49,14 +49,13 @@ fn write_guest_bytes(
     let ptr = alloc
         .call(&mut *store, len)
         .map_err(|e| PluginHostError::Plugin(format!("wasm alloc failed: {e}")))?;
-    if ptr < 0 {
-        return Err(PluginHostError::Plugin("wasm alloc returned negative pointer".into()));
-    }
+    let ptr_usize = usize::try_from(ptr)
+        .map_err(|_| PluginHostError::Plugin("wasm alloc returned negative pointer".into()))?;
     let memory = instance
         .get_memory(&*store, "memory")
         .ok_or_else(|| PluginHostError::Plugin("wasm missing memory".into()))?;
     memory
-        .write(&mut *store, ptr as usize, bytes)
+        .write(&mut *store, ptr_usize, bytes)
         .map_err(|e| PluginHostError::Plugin(format!("wasm memory write failed: {e}")))?;
     Ok((ptr, len))
 }
@@ -124,11 +123,17 @@ impl WasmPluginHandle {
                 "env",
                 "http_request",
                 |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> i64 {
-                    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    let Some(mem) = caller.get_export("memory").and_then(wasmi::Extern::into_memory) else {
                         return 0;
                     };
-                    let mut buf = vec![0u8; len.max(0) as usize];
-                    if mem.read(&caller, ptr.max(0) as usize, &mut buf).is_err() {
+                    let Ok(buf_len) = usize::try_from(len) else {
+                        return 0;
+                    };
+                    let Ok(ptr_usize) = usize::try_from(ptr) else {
+                        return 0;
+                    };
+                    let mut buf = vec![0u8; buf_len];
+                    if mem.read(&caller, ptr_usize, &mut buf).is_err() {
                         return 0;
                     }
                     let resp_val = match serde_json::from_slice::<Value>(&buf) {
@@ -140,7 +145,7 @@ impl WasmPluginHandle {
                     };
                     let Some(alloc) = caller
                         .get_export("alloc")
-                        .and_then(|e| e.into_func())
+                        .and_then(wasmi::Extern::into_func)
                         .and_then(|f| f.typed::<i32, i32>(&caller).ok())
                     else {
                         return 0;
@@ -151,10 +156,13 @@ impl WasmPluginHandle {
                     let Ok(resp_ptr) = alloc.call(&mut caller, resp_len) else {
                         return 0;
                     };
-                    if mem.write(&mut caller, resp_ptr as usize, &resp_bytes).is_err() {
+                    let Ok(resp_ptr_usize) = usize::try_from(resp_ptr) else {
+                        return 0;
+                    };
+                    if mem.write(&mut caller, resp_ptr_usize, &resp_bytes).is_err() {
                         return 0;
                     }
-                    pack_ptr_len(resp_ptr, resp_bytes.len())
+                    pack_ptr_len(resp_ptr, resp_len)
                 },
             )
             .map_err(|e| PluginHostError::Plugin(format!("wasm linker error: {e}")))?;
@@ -168,7 +176,7 @@ impl WasmPluginHandle {
             "method": "handshake",
             "params": { "config": plugin_config.cloned().unwrap_or(Value::Null) }
         });
-        let resp = Self::rpc_call_inner(&mut store, &instance, &handshake_req)?;
+        let resp = Self::rpc_call_inner(&mut store, instance, &handshake_req)?;
         let handshake: HandshakeResponse = serde_json::from_value(resp)?;
 
         Ok(Arc::new(Self {
@@ -180,7 +188,7 @@ impl WasmPluginHandle {
 
     fn rpc_call_inner(
         store: &mut Store<WasmState>,
-        instance: &Instance,
+        instance: Instance,
         req: &Value,
     ) -> Result<Value, PluginHostError> {
         let req_bytes = serde_json::to_vec(req)?;
@@ -209,10 +217,16 @@ impl WasmPluginHandle {
         Ok(val.get("result").cloned().unwrap_or(Value::Null))
     }
 
+    /// Invokes a JSON-RPC method on the Wasm plugin.
+    ///
+    /// # Errors
+    /// Returns [`PluginHostError`] if serialization, Wasm execution, or the plugin response fails.
     pub async fn rpc_call(&self, req: &Value) -> Result<Value, PluginHostError> {
         let mut guard = self.runtime.lock().await;
         let (store, instance) = &mut *guard;
-        Self::rpc_call_inner(store, instance, req)
+        let res = Self::rpc_call_inner(store, *instance, req);
+        drop(guard);
+        res
     }
 
     pub async fn on_event(&self, json_payload: String) {
@@ -220,12 +234,20 @@ impl WasmPluginHandle {
         let _ = self.rpc_call(&req).await;
     }
 
+    /// Dispatches a protocol event to the Wasm plugin.
+    ///
+    /// # Errors
+    /// Returns [`PluginHostError`] if the RPC call fails.
     pub async fn dispatch_event(&self, message: &Message) -> Result<(), PluginHostError> {
         let req = json!({ "method": "on_event", "params": message });
         let _ = self.rpc_call(&req).await?;
         Ok(())
     }
 
+    /// Forwards an HTTP request to the Wasm plugin's `handle_http` handler.
+    ///
+    /// # Errors
+    /// Returns [`PluginHostError`] if the RPC call or response deserialization fails.
     pub async fn handle_http(&self, req: HttpRequest) -> Result<HttpResponse, PluginHostError> {
         let rpc_req = json!({ "method": "handle_http", "params": req });
         let resp = self.rpc_call(&rpc_req).await?;
@@ -298,6 +320,30 @@ impl SourceManager for WasmSourceManager {
             .await
             .map_err(|e| SourceError::Internal(e.to_string()))?;
         resolve_open_stream(&self.http, &self.mirror_registry, &track.identifier, &resp).await
+    }
+
+    async fn load_lyrics(
+        &self,
+        track: &DecodedTrackData,
+    ) -> Result<Option<cantus_protocol::Lyrics>, SourceError> {
+        let req = json!({
+            "method": "load_lyrics",
+            "params": {
+                "identifier": track.identifier,
+                "uri": track.uri,
+                "title": track.title,
+                "author": track.author,
+                "isrc": track.isrc,
+                "length": track.length,
+                "sourceName": track.source_name
+            }
+        });
+        let resp = match self.handle.rpc_call(&req).await {
+            Ok(val) => val,
+            Err(e) if e.to_string().contains("unknown method") => return Ok(None),
+            Err(e) => return Err(SourceError::Internal(e.to_string())),
+        };
+        serde_json::from_value(resp).map_err(|e| SourceError::Internal(e.to_string()))
     }
 }
 

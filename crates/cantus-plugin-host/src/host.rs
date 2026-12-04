@@ -26,6 +26,91 @@ impl PluginHost {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    }
+}
+
+fn detect_compiled_runtime(path: &Path) -> Option<(String, PluginRuntime)> {
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    if file_name == "cantus-js-utils" || file_name == "cantus-js-utils.exe" {
+        return None;
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if script_interpreter(path).is_some()
+        || matches!(ext, "toml" | "md" | "txt" | "json" | "yaml" | "yml" | "lock")
+    {
+        return None;
+    }
+    if ext.eq_ignore_ascii_case("wasm") {
+        let name = path.file_stem()?.to_string_lossy().to_string();
+        return Some((name, PluginRuntime::Wasm { module: file_name }));
+    }
+    if ext.eq_ignore_ascii_case("so")
+        || ext.eq_ignore_ascii_case("dll")
+        || ext.eq_ignore_ascii_case("dylib")
+    {
+        let name = path.file_stem()?.to_string_lossy().to_string();
+        return Some((name, PluginRuntime::DspCdylib { library: file_name }));
+    }
+    if is_executable_file(path) {
+        let name = path.file_stem()?.to_string_lossy().to_string();
+        return Some((
+            name,
+            PluginRuntime::IpcProcess {
+                command: vec![format!("./{file_name}")],
+                working_dir: None,
+            },
+        ));
+    }
+    None
+}
+
+fn manifest_from_runtime(name: String, runtime: PluginRuntime) -> PluginManifest {
+    PluginManifest {
+        name,
+        version: "0.0.0".into(),
+        author: String::new(),
+        description: String::new(),
+        capabilities: Vec::new(),
+        env: HashMap::new(),
+        runtime,
+    }
+}
+
+async fn detect_dir_manifest(dir: &Path) -> Option<PluginManifest> {
+    let dir_name = dir.file_name()?.to_string_lossy().to_string();
+    let mut entries = tokio::fs::read_dir(dir).await.ok()?;
+    let mut fallback: Option<(String, PluginRuntime)> = None;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let p = entry.path();
+        if let Some((name, runtime)) = detect_compiled_runtime(&p) {
+            if name == dir_name {
+                return Some(manifest_from_runtime(name, runtime));
+            }
+            if fallback.is_none() {
+                fallback = Some((name, runtime));
+            }
+        }
+    }
+    fallback.map(|(name, runtime)| manifest_from_runtime(name, runtime))
+}
+
 fn script_interpreter(path: &Path) -> Option<&'static str> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("js" | "mjs" | "cjs") => Some("node"),
@@ -62,11 +147,21 @@ async fn spawn_ipc_plugin(
                     Arc::clone(&host.mirror_registry),
                 )));
             }
+            let plugin_name = if handle.handshake.name.is_empty() {
+                manifest.name.clone()
+            } else {
+                handle.handshake.name.clone()
+            };
+            let plugin_version = if handle.handshake.version.is_empty() {
+                manifest.version.clone()
+            } else {
+                handle.handshake.version.clone()
+            };
             host.plugin_infos.push(PluginInfo {
-                name: manifest.name.clone(),
-                version: manifest.version.clone(),
+                name: plugin_name.clone(),
+                version: plugin_version,
             });
-            host.ipc_plugins.insert(manifest.name.clone(), handle);
+            host.ipc_plugins.insert(plugin_name, handle);
         }
         Err(e) => {
             error!(plugin = %manifest.name, error = %e, "failed to start IPC plugin");
@@ -105,101 +200,25 @@ impl PluginHost {
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
             if !path.is_dir() {
+                if let Some((name, runtime)) = detect_compiled_runtime(&path) {
+                    let manifest = manifest_from_runtime(name, runtime);
+                    info!(plugin = %manifest.name, "auto-detected compiled Cantus plugin");
+                    load_manifest_plugin(&mut host, source_registry, &manifest, dir, plugin_configs)
+                        .await;
+                }
                 continue;
             }
             let manifest_path = path.join("plugin.toml");
-            if !manifest_path.exists() {
+            let manifest = if manifest_path.exists() {
+                let raw = tokio::fs::read_to_string(&manifest_path).await?;
+                toml::from_str(&raw)?
+            } else if let Some(detected) = detect_dir_manifest(&path).await {
+                detected
+            } else {
                 continue;
-            }
-
-            let raw = tokio::fs::read_to_string(&manifest_path).await?;
-            let manifest: PluginManifest = toml::from_str(&raw)?;
+            };
             info!(plugin = %manifest.name, version = %manifest.version, "loading Cantus plugin");
-
-            match &manifest.runtime {
-                PluginRuntime::IpcProcess {
-                    command,
-                    working_dir,
-                } => {
-                    let workdir = working_dir
-                        .as_ref()
-                        .map_or_else(|| path.clone(), |w| path.join(w));
-                    spawn_ipc_plugin(
-                        &mut host,
-                        source_registry,
-                        &manifest,
-                        command,
-                        &workdir,
-                        plugin_configs.get(&manifest.name),
-                    )
-                    .await;
-                }
-                PluginRuntime::DspCdylib { library } => {
-                    let lib_path = path.join(library);
-                    match CdylibDspFactory::load(&lib_path) {
-                        Ok(factory) => {
-                            let dsp_name = factory.name().to_string();
-                            host.dsp_factories.insert(dsp_name, Arc::new(factory));
-                            host.plugin_infos.push(PluginInfo {
-                                name: manifest.name.clone(),
-                                version: manifest.version.clone(),
-                            });
-                        }
-                        Err(e) => {
-                            error!(plugin = %manifest.name, error = %e, "failed to load DSP cdylib");
-                        }
-                    }
-                }
-                PluginRuntime::Wasm { module } => {
-                    let wasm_path = path.join(module);
-                    match WasmPluginHandle::load(
-                        &manifest.name,
-                        &wasm_path,
-                        plugin_configs.get(&manifest.name),
-                    )
-                    .await
-                    {
-                        Ok(handle) => {
-                            for src in &handle.handshake.source_names {
-                                source_registry.register(Arc::new(WasmSourceManager::new(
-                                    src.clone(),
-                                    Arc::clone(&handle),
-                                    Arc::clone(&host.mirror_registry),
-                                )));
-                            }
-                            host.plugin_infos.push(PluginInfo {
-                                name: manifest.name.clone(),
-                                version: manifest.version.clone(),
-                            });
-                            host.wasm_plugins.insert(manifest.name.clone(), handle);
-                        }
-                        Err(e) => {
-                            error!(plugin = %manifest.name, path = %wasm_path.display(), error = %e, "failed to load Wasm plugin");
-                        }
-                    }
-                }
-                PluginRuntime::Script { entry } => {
-                    let script_path = path.join(entry);
-                    if !script_path.exists() {
-                        error!(plugin = %manifest.name, path = %script_path.display(), "Script entry not found");
-                        continue;
-                    }
-                    let Some(interp) = script_interpreter(&script_path) else {
-                        error!(plugin = %manifest.name, path = %script_path.display(), "unsupported script extension");
-                        continue;
-                    };
-                    let cmd = vec![interp.to_string(), entry.clone()];
-                    spawn_ipc_plugin(
-                        &mut host,
-                        source_registry,
-                        &manifest,
-                        &cmd,
-                        &path,
-                        plugin_configs.get(&manifest.name),
-                    )
-                    .await;
-                }
-            }
+            load_manifest_plugin(&mut host, source_registry, &manifest, &path, plugin_configs).await;
         }
 
         Ok(host)
@@ -235,6 +254,99 @@ impl PluginHost {
     }
 }
 
+async fn load_manifest_plugin(
+    host: &mut PluginHost,
+    source_registry: &mut SourceManagerRegistry,
+    manifest: &PluginManifest,
+    path: &Path,
+    plugin_configs: &HashMap<String, serde_json::Value>,
+) {
+    match &manifest.runtime {
+        PluginRuntime::IpcProcess {
+            command,
+            working_dir,
+        } => {
+            let workdir = working_dir
+                .as_ref()
+                .map_or_else(|| path.to_path_buf(), |w| path.join(w));
+            spawn_ipc_plugin(
+                host,
+                source_registry,
+                manifest,
+                command,
+                &workdir,
+                plugin_configs.get(&manifest.name),
+            )
+            .await;
+        }
+        PluginRuntime::DspCdylib { library } => {
+            let lib_path = path.join(library);
+            match CdylibDspFactory::load(&lib_path) {
+                Ok(factory) => {
+                    let dsp_name = factory.name().to_string();
+                    host.dsp_factories.insert(dsp_name, Arc::new(factory));
+                    host.plugin_infos.push(PluginInfo {
+                        name: manifest.name.clone(),
+                        version: manifest.version.clone(),
+                    });
+                }
+                Err(e) => {
+                    error!(plugin = %manifest.name, error = %e, "failed to load DSP cdylib");
+                }
+            }
+        }
+        PluginRuntime::Wasm { module } => {
+            let wasm_path = path.join(module);
+            match WasmPluginHandle::load(
+                &manifest.name,
+                &wasm_path,
+                plugin_configs.get(&manifest.name),
+            )
+            .await
+            {
+                Ok(handle) => {
+                    for src in &handle.handshake.source_names {
+                        source_registry.register(Arc::new(WasmSourceManager::new(
+                            src.clone(),
+                            Arc::clone(&handle),
+                            Arc::clone(&host.mirror_registry),
+                        )));
+                    }
+                    host.plugin_infos.push(PluginInfo {
+                        name: manifest.name.clone(),
+                        version: manifest.version.clone(),
+                    });
+                    host.wasm_plugins.insert(manifest.name.clone(), handle);
+                }
+                Err(e) => {
+                    error!(plugin = %manifest.name, path = %wasm_path.display(), error = %e, "failed to load Wasm plugin");
+                }
+            }
+        }
+        PluginRuntime::Script { entry } => {
+            let script_path = path.join(entry);
+            if !script_path.exists() {
+                error!(plugin = %manifest.name, path = %script_path.display(), "Script entry not found");
+                return;
+            }
+            let Some(interp) = script_interpreter(&script_path) else {
+                error!(plugin = %manifest.name, path = %script_path.display(), "unsupported script extension");
+                return;
+            };
+            let cmd = vec![interp.to_string(), entry.clone()];
+            spawn_ipc_plugin(
+                host,
+                source_registry,
+                manifest,
+                &cmd,
+                path,
+                plugin_configs.get(&manifest.name),
+            )
+            .await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +358,19 @@ mod tests {
         assert_eq!(script_interpreter(Path::new("plugin.py")), Some("python3"));
         assert_eq!(script_interpreter(Path::new("plugin.lua")), Some("lua"));
         assert_eq!(script_interpreter(Path::new("plugin.txt")), None);
+    }
+
+    #[test]
+    fn detects_compiled_plugins_but_skips_scripts() {
+        assert!(matches!(
+            detect_compiled_runtime(Path::new("my_plugin.wasm")),
+            Some((name, PluginRuntime::Wasm { .. })) if name == "my_plugin"
+        ));
+        assert!(matches!(
+            detect_compiled_runtime(Path::new("libdsp.so")),
+            Some((name, PluginRuntime::DspCdylib { .. })) if name == "libdsp"
+        ));
+        assert!(detect_compiled_runtime(Path::new("index.js")).is_none());
+        assert!(detect_compiled_runtime(Path::new("plugin.toml")).is_none());
     }
 }

@@ -42,11 +42,9 @@ async fn v4_rest_and_websocket_parity() {
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
-    // 1. Unauthorized without password
     let unauth = client.get(format!("{base}/v4/info")).send().await.unwrap();
     assert_eq!(unauth.status(), 401);
 
-    // 2. /version
     let ver = client
         .get(format!("{base}/version"))
         .header("Authorization", "secret-pass")
@@ -58,7 +56,6 @@ async fn v4_rest_and_websocket_parity() {
         .unwrap();
     assert_eq!(ver, "4.0.0");
 
-    // 3. /v4/info
     let info: Info = client
         .get(format!("{base}/v4/info"))
         .header("Authorization", "secret-pass")
@@ -71,8 +68,7 @@ async fn v4_rest_and_websocket_parity() {
     assert_eq!(info.version.semver, "4.0.0");
     assert!(info.filters.contains(&"equalizer".to_string()));
 
-    // 4. /v4/stats
-    let stats: Stats = client
+    let server_stats: Stats = client
         .get(format!("{base}/v4/stats"))
         .header("Authorization", "secret-pass")
         .send()
@@ -81,9 +77,8 @@ async fn v4_rest_and_websocket_parity() {
         .json()
         .await
         .unwrap();
-    assert_eq!(stats.players, 0);
+    assert_eq!(server_stats.players, 0);
 
-    // 5. WebSocket /v4/websocket -> Ready -> PATCH player
     let mut req = format!("ws://{addr}/v4/websocket")
         .into_client_request()
         .unwrap();
@@ -140,4 +135,48 @@ password = "youshallnotpass"
     let cfg: AppConfig = toml::from_str(raw).expect("toml config should parse");
     assert_eq!(cfg.server.port, 2333);
     assert_eq!(cfg.lavalink.server.password, "youshallnotpass");
+}
+
+#[tokio::test]
+async fn loadsearch_returns_no_content_when_empty() {
+    let mut cfg = AppConfig::default();
+    cfg.lavalink.server.password = "secret-pass".into();
+
+    let (player_events_tx, _prx) = mpsc::unbounded_channel();
+    let (voice_events_tx, _vrx) = mpsc::unbounded_channel();
+
+    let state = Arc::new(AppState {
+        config: cfg,
+        sessions: RwLock::new(HashMap::new()),
+        sources: Arc::new(SourceManagerRegistry::new()),
+        route_planner: None,
+        plugin_host: Arc::new(PluginHost::default()),
+        player_events_tx,
+        voice_events_tx,
+        started_at: Instant::now(),
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    let res = reqwest::Client::new()
+        .get(format!("http://{addr}/v4/loadsearch?query=ytsearch:hello&types=track,playlist"))
+        .header("Authorization", "secret-pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 204);
+
+    let player_lyrics = reqwest::Client::new()
+        .get(format!(
+            "http://{addr}/v4/sessions/missing/players/123/track/lyrics"
+        ))
+        .header("Authorization", "secret-pass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(player_lyrics.status(), 404);
 }
