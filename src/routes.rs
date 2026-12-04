@@ -37,6 +37,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v4/sessions/{session_id}/players/{guild_id}/track/lyrics",
             get(get_player_lyrics),
         )
+        .route(
+            "/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe",
+            post(subscribe_lyrics).delete(unsubscribe_lyrics),
+        )
         .route("/v4/decodetrack", get(decode_track))
         .route("/v4/decodetracks", post(decode_tracks))
         .route("/v4/sessions/{session_id}", patch(update_session))
@@ -133,6 +137,16 @@ async fn get_info(State(state): State<Arc<AppState>>) -> Json<Info> {
         .collect();
     filters.extend(state.plugin_host.dsp_factories.keys().cloned());
 
+    let mut plugins = state.plugin_host.plugin_infos.clone();
+    for builtin in ["lavasearch-plugin", "lavalyrics-plugin", "lavasrc-plugin"] {
+        if !plugins.iter().any(|p| p.name == builtin) {
+            plugins.push(cantus_protocol::PluginInfo {
+                name: builtin.into(),
+                version: "1.0.0".into(),
+            });
+        }
+    }
+
     Json(Info {
         version: Version::from_semver("4.0.0"),
         build_time: 0,
@@ -145,7 +159,7 @@ async fn get_info(State(state): State<Arc<AppState>>) -> Json<Info> {
         lavaplayer: "cantus-audio-0.1.0".into(),
         source_managers: state.sources.source_names(),
         filters,
-        plugins: state.plugin_host.plugin_infos.clone(),
+        plugins,
     })
 }
 
@@ -275,6 +289,30 @@ async fn get_player_lyrics(
             &path,
         )),
     }
+}
+
+async fn subscribe_lyrics(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, guild_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let path = format!("/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe");
+    let sessions = state.sessions.read();
+    let session = sessions
+        .get(&session_id)
+        .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found", &path))?;
+    let has_player = session.lock().players.contains_key(&guild_id);
+    drop(sessions);
+    if !has_player {
+        return Err(json_error(StatusCode::NOT_FOUND, "Player not found", &path));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn unsubscribe_lyrics(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, guild_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    subscribe_lyrics(State(state), Path((session_id, guild_id))).await
 }
 
 #[derive(Deserialize)]
