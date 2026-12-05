@@ -2,11 +2,14 @@ use crate::crypto::{
     EncryptionMode, VoiceCipher, build_ip_discovery_packet, parse_ip_discovery_response,
 };
 use crate::dave::{DaveManager, DaveOutgoing};
-use cantus_audio::{FRAME_DURATION_MS, FRAME_SAMPLES, SILENCE_OPUS_FRAME, SharedAudioPlayer};
+use crate::gateway::{
+    GatewayPayload, HelloData, IdentifyData, ReadyData, SessionDescriptionData, VoiceEvent,
+};
+use crate::rtp_pacer::{RtpPacerParams, run_rtp_pacer};
+use cantus_audio::SharedAudioPlayer;
 use cantus_protocol::VoiceState;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -17,53 +20,6 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{error, info, warn};
-
-#[derive(Debug, Clone)]
-pub enum VoiceEvent {
-    WebSocketClosed {
-        guild_id: String,
-        code: u16,
-        reason: String,
-        by_remote: bool,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-struct GatewayPayload {
-    op: u8,
-    d: Value,
-    #[serde(default)]
-    seq: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReadyData {
-    ssrc: u32,
-    ip: String,
-    port: u16,
-    modes: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HelloData {
-    heartbeat_interval: u64,
-}
-
-#[derive(Debug, Deserialize)]
-struct SessionDescriptionData {
-    secret_key: Vec<u8>,
-    #[serde(default)]
-    dave_protocol_version: Option<u16>,
-}
-
-#[derive(Debug, Serialize)]
-struct IdentifyData<'a> {
-    server_id: &'a str,
-    user_id: &'a str,
-    session_id: &'a str,
-    token: &'a str,
-    max_dave_protocol_version: u16,
-}
 
 pub struct VoiceConnection {
     guild_id: String,
@@ -255,16 +211,16 @@ fn handle_session_description_op(
     if let Some(h) = sender_handle.take() {
         h.abort();
     }
-    *sender_handle = Some(tokio::spawn(run_rtp_pacer(
-        ready_ssrc,
-        sock,
+    *sender_handle = Some(tokio::spawn(run_rtp_pacer(RtpPacerParams {
+        ssrc: ready_ssrc,
+        socket: sock,
         cipher,
-        Arc::clone(ctx.player),
-        Arc::clone(ctx.dave),
-        Arc::clone(ctx.speaking_active),
-        ctx.out_tx.clone(),
-        ctx.shutdown_rx.clone(),
-    )));
+        player: Arc::clone(ctx.player),
+        dave: Arc::clone(ctx.dave),
+        speaking_active: Arc::clone(ctx.speaking_active),
+        ws_out: ctx.out_tx.clone(),
+        shutdown_rx: ctx.shutdown_rx.clone(),
+    })));
     true
 }
 
@@ -606,77 +562,5 @@ fn send_dave_outgoing(out_tx: &mpsc::UnboundedSender<WsMessage>, items: Vec<Dave
             DaveOutgoing::Json(j) => WsMessage::Text(j.into()),
         };
         let _ = out_tx.send(msg);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_rtp_pacer(
-    ssrc: u32,
-    socket: Arc<UdpSocket>,
-    cipher: VoiceCipher,
-    player: SharedAudioPlayer,
-    dave: Arc<Mutex<DaveManager>>,
-    speaking_active: Arc<AtomicBool>,
-    ws_out: mpsc::UnboundedSender<WsMessage>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut seq: u16 = 0;
-    let mut timestamp: u32 = 0;
-    let mut nonce: u32 = 1;
-    let mut speaking = false;
-    let mut silence_left: u8 = 0;
-
-    let mut interval = tokio::time::interval(Duration::from_millis(FRAME_DURATION_MS));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
-
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            _ = interval.tick() => {
-                let maybe_opus = {
-                    let mut guard = player.lock();
-                    guard.provide_opus_frame()
-                };
-
-                let payload_opt = match maybe_opus {
-                    Some(pkt) => {
-                        if !speaking {
-                            speaking = true;
-                            speaking_active.store(true, Ordering::Relaxed);
-                            let msg = json!({
-                                "op": 5,
-                                "d": { "speaking": 1, "delay": 0, "ssrc": ssrc }
-                            });
-                            let _ = ws_out.send(WsMessage::Text(msg.to_string().into()));
-                        }
-                        silence_left = 5;
-                        Some(pkt)
-                    }
-                    None if silence_left > 0 => {
-                        silence_left -= 1;
-                        if silence_left == 0 && speaking {
-                            speaking = false;
-                            speaking_active.store(false, Ordering::Relaxed);
-                        }
-                        Some(SILENCE_OPUS_FRAME.to_vec())
-                    }
-                    None => None,
-                };
-
-                if let Some(opus) = payload_opt {
-                    let e2ee_frame = dave.lock().encrypt_audio_frame(&opus).into_owned();
-                    if let Ok(rtp) = cipher.seal_rtp_packet(seq, timestamp, ssrc, nonce, &e2ee_frame) {
-                        let _ = socket.send(&rtp).await;
-                        seq = seq.wrapping_add(1);
-                        timestamp = timestamp.wrapping_add(u32::try_from(FRAME_SAMPLES).unwrap_or(960));
-                        nonce = nonce.wrapping_add(1);
-                    }
-                }
-            }
-        }
     }
 }

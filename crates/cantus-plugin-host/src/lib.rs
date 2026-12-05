@@ -1,6 +1,8 @@
 pub mod dsp_loader;
+mod hls;
 pub mod host;
 pub mod ipc_client;
+pub mod stream_resolver;
 pub mod wasm_client;
 
 pub use host::PluginHost;

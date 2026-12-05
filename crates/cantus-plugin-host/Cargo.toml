@@ -14,6 +14,7 @@ cantus-sources = { path = "../cantus-sources" }
 libloading.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

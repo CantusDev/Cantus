@@ -44,12 +44,25 @@ pub struct ClientSession {
     pub timeout_secs: u64,
     pub players: HashMap<String, GuildPlayer>,
     pub ws_tx: Option<mpsc::UnboundedSender<Message>>,
+    pub pending_events: Mutex<Vec<Message>>,
 }
 
 impl ClientSession {
     pub fn send_ws(&self, msg: Message) {
         if let Some(tx) = &self.ws_tx {
-            let _ = tx.send(msg);
+            if let Err(err) = tx.send(msg)
+                && self.resuming
+            {
+                let mut q = self.pending_events.lock();
+                if q.len() < 64 {
+                    q.push(err.0);
+                }
+            }
+        } else if self.resuming {
+            let mut q = self.pending_events.lock();
+            if q.len() < 64 {
+                q.push(msg);
+            }
         }
     }
 }

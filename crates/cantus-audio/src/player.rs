@@ -98,6 +98,21 @@ impl AudioPlayer {
         start_position_ms: Option<u64>,
         end_time_ms: Option<u64>,
     ) -> Result<(), AudioDecodeError> {
+        let mut decoder = SymphoniaDecoder::open(source, hint_ext)?;
+        if let Some(pos) = start_position_ms.filter(|&p| p > 0) {
+            decoder.seek(pos)?;
+        }
+        self.play_decoder(track, decoder, start_position_ms, end_time_ms);
+        Ok(())
+    }
+
+    pub fn play_decoder(
+        &mut self,
+        track: Track,
+        decoder: SymphoniaDecoder,
+        start_position_ms: Option<u64>,
+        end_time_ms: Option<u64>,
+    ) {
         if let Some(prev) = self.active.take() {
             let _ = self.events_tx.send(PlayerEvent::TrackEnd {
                 guild_id: self.guild_id.clone(),
@@ -106,12 +121,7 @@ impl AudioPlayer {
             });
         }
 
-        let mut decoder = SymphoniaDecoder::open(source, hint_ext)?;
         let pos = start_position_ms.unwrap_or(0);
-        if pos > 0 {
-            decoder.seek(pos)?;
-        }
-
         self.filter_chain.reset();
         let _ = self.events_tx.send(PlayerEvent::TrackStart {
             guild_id: self.guild_id.clone(),
@@ -125,7 +135,6 @@ impl AudioPlayer {
             end_time_ms,
             stuck_frames: 0,
         });
-        Ok(())
     }
 
     pub fn stop(&mut self) {

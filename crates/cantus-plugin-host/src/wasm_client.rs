@@ -1,4 +1,5 @@
-use crate::ipc_client::{PluginHostError, ensure_load_result_encoded, resolve_open_stream};
+use crate::ipc_client::PluginHostError;
+use crate::stream_resolver::{ensure_load_result_encoded, resolve_open_stream};
 use async_trait::async_trait;
 use cantus_plugin_api::proto::{HandshakeResponse, HttpRequest, HttpResponse};
 use cantus_protocol::{DecodedTrackData, LoadResult, Message};
@@ -311,7 +312,8 @@ impl SourceManager for WasmSourceManager {
                 "title": track.title,
                 "author": track.author,
                 "isrc": track.isrc,
-                "length": track.length
+                "length": track.length,
+                "sourceName": track.source_name
             }
         });
         let resp = self

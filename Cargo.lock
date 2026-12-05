@@ -369,6 +369,7 @@ dependencies = [
  "libloading",
  "reqwest",
  "serde_json",
+ "symphonia",
  "thiserror",
  "tokio",
  "tokio-stream",
