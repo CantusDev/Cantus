@@ -321,7 +321,7 @@ impl SourceManager for WasmSourceManager {
             .rpc_call(&req)
             .await
             .map_err(|e| SourceError::Internal(e.to_string()))?;
-        resolve_open_stream(&self.http, &self.mirror_registry, &track.identifier, &resp).await
+        resolve_open_stream(&self.http, &self.mirror_registry, track, &resp).await
     }
 
     async fn load_lyrics(

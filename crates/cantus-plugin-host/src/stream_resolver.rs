@@ -168,10 +168,56 @@ fn decoded_from_track(track: &Track) -> Result<DecodedTrackData, SourceError> {
     })
 }
 
+fn normalize_words(s: &str) -> Vec<String> {
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .map(str::to_string)
+        .collect()
+}
+
+fn score_mirror_candidate(original: &DecodedTrackData, cand: &cantus_protocol::Track) -> i64 {
+    let mut score: i64 = 0;
+
+    // Heavily penalize ~30s preview clips when original track is > 60s.
+    if original.length > 60_000 && cand.info.length > 0 && cand.info.length < 45_000 {
+        score -= 10_000;
+    }
+
+    if original.length > 0 && cand.info.length > 0 {
+        let diff_secs = original.length.abs_diff(cand.info.length) / 1000;
+        if diff_secs <= 5 {
+            score += 500;
+        } else if diff_secs <= 15 {
+            score += 250;
+        } else if diff_secs > 60 {
+            score -= i64::try_from(diff_secs.min(1000)).unwrap_or(1000);
+        }
+    }
+
+    let orig_title = normalize_words(&original.title);
+    let cand_title = normalize_words(&cand.info.title);
+    for w in &orig_title {
+        if cand_title.contains(w) {
+            score += 100;
+        }
+    }
+
+    let orig_author = normalize_words(&original.author);
+    let cand_author = normalize_words(&cand.info.author);
+    for w in &orig_author {
+        if cand_author.contains(w) || cand_title.contains(w) {
+            score += 60;
+        }
+    }
+
+    score
+}
+
 pub(crate) async fn resolve_open_stream(
     http: &reqwest::Client,
     mirror_registry: &OnceLock<Arc<SourceManagerRegistry>>,
-    identifier: &str,
+    original: &DecodedTrackData,
     resp: &Value,
 ) -> Result<OpenedAudioStream, SourceError> {
     if let Some(mirror_val) = resp.get("mirror") {
@@ -185,21 +231,19 @@ pub(crate) async fn resolve_open_stream(
         };
         for query in queries {
             let loaded = Box::pin(registry.load_item(query)).await;
-            let track = match loaded {
-                LoadResult::Track(t) => Some(t),
-                LoadResult::Search(mut list)
-                | LoadResult::Playlist(cantus_protocol::Playlist {
-                    tracks: mut list, ..
-                }) => {
-                    if list.is_empty() {
-                        None
-                    } else {
-                        Some(list.swap_remove(0))
-                    }
-                }
-                LoadResult::Empty(_) | LoadResult::Error(_) => None,
+            let mut candidates = match loaded {
+                LoadResult::Track(t) => vec![t],
+                LoadResult::Search(list)
+                | LoadResult::Playlist(cantus_protocol::Playlist { tracks: list, .. }) => list,
+                LoadResult::Empty(_) | LoadResult::Error(_) => Vec::new(),
             };
-            if let Some(t) = track {
+            if candidates.len() > 1 {
+                candidates.sort_by_key(|c| std::cmp::Reverse(score_mirror_candidate(original, c)));
+            }
+            for t in candidates.into_iter().take(5) {
+                if original.length > 60_000 && t.info.length > 0 && t.info.length < 45_000 {
+                    continue;
+                }
                 let decoded = decoded_from_track(&t)?;
                 if let Ok(stream) = Box::pin(registry.open_stream(&decoded)).await {
                     return Ok(stream);
@@ -208,5 +252,5 @@ pub(crate) async fn resolve_open_stream(
         }
         return Err(SourceError::Internal("no mirror provider matched track".into()));
     }
-    fetch_audio_stream(http, identifier, resp).await
+    fetch_audio_stream(http, &original.identifier, resp).await
 }
