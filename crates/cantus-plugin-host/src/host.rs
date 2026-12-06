@@ -48,7 +48,7 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn detect_compiled_runtime(path: &Path) -> Option<(String, PluginRuntime)> {
     let file_name = path.file_name()?.to_string_lossy().to_string();
-    if file_name == "cantus-js-utils" || file_name == "cantus-js-utils.exe" {
+    if file_name.starts_with("cantus-js-utils") {
         return None;
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");

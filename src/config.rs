@@ -22,7 +22,11 @@ impl AppConfig {
     #[must_use]
     pub fn load_or_default(path: &Path) -> Self {
         if !path.exists() {
-            return Self::default();
+            let template = include_str!("../cantus.example.toml");
+            if std::fs::write(path, template).is_ok() {
+                tracing::info!(path = %path.display(), "created default config file");
+            }
+            return toml::from_str(template).unwrap_or_default();
         }
         std::fs::read_to_string(path).map_or_else(
             |_| Self::default(),
