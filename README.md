@@ -2,7 +2,7 @@
 
 *cantus* (Latin) means song or melody — from *cantus firmus*, the core melody that keeps everything else in sync.
 
-Basically, it's a Discord audio node written in pure Rust so it stays light, fast, and out of your way.
+A lightweight, Lavalink v4-compatible Discord audio node written in pure Rust.
 
 > [!WARNING]
 > Still in **alpha**, so expect rough edges and breaking changes here and there. Found a bug? Open an issue at [github.com/CantusDev/Cantus/issues](https://github.com/CantusDev/Cantus/issues).
@@ -14,27 +14,23 @@ Basically, it's a Discord audio node written in pure Rust so it stays light, fas
 
 ```mermaid
 flowchart LR
-    Bot["Discord Bot (WS + REST v4)"] <--> Server["Cantus Core (Axum)"]
-    Server --> Sources["Source Registry (HTTP / SoundCloud / Bandcamp)"]
-    Server --> Plugins["Plugin Host (IPC / cdylib / Wasm / Script)"]
-    Sources --> Audio["Audio Engine (Symphonia + Rubato + 10 DSP Filters + Opus)"]
+    Bot["Discord Bot"] <--> Server["Cantus Core"]
+    Server --> Sources["Sources"]
+    Server --> Plugins["Plugins"]
+    Sources --> Audio["Audio Engine"]
     Plugins --> Audio
-    Audio --> Voice["Voice Transport (Gateway v8 + DAVE E2EE + AEAD RTP)"]
-    Voice --> Discord["Discord Voice Server (UDP)"]
+    Audio --> Voice["Voice (DAVE)"]
+    Voice --> Discord["Discord UDP"]
 ```
 
 ## Features
 
-| Component | Implementation |
-| :--- | :--- |
-| **API & Transport** | REST v4 & WebSocket v4 protocol (`axum`, `tokio`) |
-| **Audio Engine** | `symphonia` decoding, `rubato` Sinc resampling, `audiopus` encoding (48 kHz stereo) |
-| **Track Codec** | Base64 binary track serialization & `userData` support |
-| **DSP Filters** | Volume, Equalizer, Karaoke, Timescale, Tremolo, Vibrato, Distortion, Rotation, ChannelMix, LowPass |
-| **RoutePlanner** | IPv4/IPv6 CIDR rotation (`Rotating`, `NanoSwitch`, `RotatingNanoSwitch`, `LoadBalance`) |
-| **Voice Protocol** | Discord Voice Gateway v8, UDP IP discovery, `aead_aes256_gcm_rtpsize`, DAVE E2EE (`davey`) |
-| **Plugin System** | Zero-port local plugins (`ipc_process`, `dsp_cdylib`, `wasm`, `script`) |
-| **Observability** | Structured logging (`tracing`) and optional Prometheus `/metrics` endpoint |
+- **Lavalink v4 Compatible** — Drop-in REST & WebSocket v4 (`axum`, `tokio`)
+- **Audio Engine** — `symphonia` decode, `rubato` resample, `audiopus` 48 kHz stereo + 10 DSP filters
+- **Discord Voice** — Voice Gateway v8, `aead_aes256_gcm_rtpsize`, DAVE E2EE (`davey`)
+- **Plugin System** — Zero-port plugins (`ipc_process`, `dsp_cdylib`, `wasm`, `script`)
+- **RoutePlanner** — IPv4/IPv6 CIDR rotation (`Rotating`, `NanoSwitch`, `RotatingNanoSwitch`, `LoadBalance`)
+- **Observability** — Structured logging (`tracing`) & optional Prometheus `/metrics`
 
 ## Quick Start
 
