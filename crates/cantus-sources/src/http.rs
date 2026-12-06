@@ -18,6 +18,26 @@ impl HttpAudioSourceManager {
         Self { client }
     }
 
+    fn is_supported_media(content_type: Option<&str>, ext: Option<&str>) -> bool {
+        if ext.is_some() {
+            return true;
+        }
+        let Some(ct) = content_type else {
+            return false;
+        };
+        let mime = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        mime.starts_with("audio/")
+            || mime.starts_with("video/")
+            || mime == "application/ogg"
+            || mime == "application/octet-stream"
+            || mime == "binary/octet-stream"
+    }
+
     fn guess_ext(url: &str, content_type: Option<&str>) -> Option<String> {
         if let Some(ct) = content_type {
             let ct = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
@@ -158,6 +178,9 @@ impl SourceManager for HttpAudioSourceManager {
         }
 
         let ext = Self::guess_ext(identifier, content_type.as_deref());
+        if !Self::is_supported_media(content_type.as_deref(), ext.as_deref()) {
+            return Ok(None);
+        }
         let title = Url::parse(identifier)
             .ok()
             .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)))
