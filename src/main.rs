@@ -140,6 +140,11 @@ async fn async_main() {
     let _ = std::fs::create_dir_all("logs");
 
     let cfg = config::AppConfig::load_or_default(Path::new("cantus.toml"));
+    if !cfg.plugins.is_empty() {
+        let mut keys: Vec<&str> = cfg.plugins.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        info!(plugins = ?keys, "loaded plugin configs from cantus.toml");
+    }
     let mut sources = build_sources(&cfg, &reqwest::Client::new());
 
     let plugin_host =

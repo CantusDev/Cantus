@@ -28,10 +28,19 @@ impl AppConfig {
             }
             return toml::from_str(template).unwrap_or_default();
         }
-        std::fs::read_to_string(path).map_or_else(
-            |_| Self::default(),
-            |raw| toml::from_str(&raw).unwrap_or_default(),
-        )
+        match std::fs::read_to_string(path) {
+            Ok(raw) => match toml::from_str(&raw) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::error!(path = %path.display(), error = %err, "failed to parse config file; falling back to defaults");
+                    Self::default()
+                }
+            },
+            Err(err) => {
+                tracing::error!(path = %path.display(), error = %err, "failed to read config file; falling back to defaults");
+                Self::default()
+            }
+        }
     }
 
     #[must_use]

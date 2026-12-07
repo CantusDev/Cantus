@@ -5,9 +5,10 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use cantus_audio::PlayerEvent;
 use cantus_protocol::{
-    DecodedTrackData, LoadResult, Omissible, Player, PlayerUpdate, Session, SessionUpdate, Track,
-    VoiceState,
+    AudioTrackEndReason, DecodedTrackData, Exception, LoadResult, Omissible, Player, PlayerUpdate,
+    Session, SessionUpdate, Severity, Track, VoiceState,
 };
 use cantus_voice::VoiceConnection;
 use parking_lot::Mutex;
@@ -164,6 +165,30 @@ fn apply_player_sync_updates(
     Ok(audio_player)
 }
 
+fn emit_track_load_failed(
+    state: &AppState,
+    guild_id: &str,
+    track: Track,
+    message: String,
+    cause: &str,
+) {
+    let _ = state.player_events_tx.send(PlayerEvent::TrackException {
+        guild_id: guild_id.to_string(),
+        track: track.clone(),
+        exception: Exception {
+            message: Some(message),
+            severity: Severity::Common,
+            cause: cause.to_string(),
+            cause_stack_trace: String::new(),
+        },
+    });
+    let _ = state.player_events_tx.send(PlayerEvent::TrackEnd {
+        guild_id: guild_id.to_string(),
+        track,
+        reason: AudioTrackEndReason::LoadFailed,
+    });
+}
+
 async fn start_proto_track(
     state: &AppState,
     audio_player: &cantus_audio::SharedAudioPlayer,
@@ -174,20 +199,43 @@ async fn start_proto_track(
 ) -> Result<(), ApiError> {
     let (start_pos, end_ms) = bounds;
     tracing::debug!(guild_id = %guild_id, title = %proto_track.info.title, "decoding track");
-    let decoded = DecodedTrackData::decode_base64(&proto_track.encoded).map_err(|e| {
-        tracing::error!(guild_id = %guild_id, error = %e, "failed to decode track");
-        json_error(StatusCode::BAD_REQUEST, &e.to_string(), path)
-    })?;
+    let decoded = match DecodedTrackData::decode_base64(&proto_track.encoded) {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!(guild_id = %guild_id, error = %e, "failed to decode track");
+            let msg = e.to_string();
+            emit_track_load_failed(
+                state,
+                guild_id,
+                proto_track,
+                msg.clone(),
+                "cantus_protocol::TrackCodecError",
+            );
+            return Err(json_error(StatusCode::BAD_REQUEST, &msg, path));
+        }
+    };
     tracing::debug!(guild_id = %guild_id, source = %decoded.source_name, identifier = %decoded.identifier, "opening stream");
-    let opened = state.sources.open_stream(&decoded).await.map_err(|e| {
-        tracing::error!(guild_id = %guild_id, identifier = %decoded.identifier, error = %e, "failed to open stream");
-        json_error(StatusCode::BAD_REQUEST, &e.to_string(), path)
-    })?;
+    let opened = match state.sources.open_stream(&decoded).await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::error!(guild_id = %guild_id, identifier = %decoded.identifier, error = %e, "failed to open stream");
+            let msg = e.to_string();
+            emit_track_load_failed(
+                state,
+                guild_id,
+                proto_track,
+                msg.clone(),
+                "cantus_sources::SourceError",
+            );
+            return Err(json_error(StatusCode::BAD_REQUEST, &msg, path));
+        }
+    };
     let title = proto_track.info.title.clone();
     tracing::debug!(guild_id = %guild_id, title = %title, hint_ext = ?opened.hint_ext, "starting audio decoder");
     let player_clone = Arc::clone(audio_player);
     let title_err = title.clone();
-    tokio::task::spawn_blocking(move || {
+    let track_for_play = proto_track.clone();
+    let decode_res = tokio::task::spawn_blocking(move || {
         let mut audio_decoder =
             cantus_audio::SymphoniaDecoder::open(opened.source, opened.hint_ext.as_deref())?;
         if let Some(pos) = start_pos.filter(|&p| p > 0) {
@@ -195,18 +243,38 @@ async fn start_proto_track(
         }
         player_clone
             .lock()
-            .play_decoder(proto_track, audio_decoder, start_pos, end_ms);
+            .play_decoder(track_for_play, audio_decoder, start_pos, end_ms);
         Ok::<(), cantus_audio::AudioDecodeError>(())
     })
-    .await
-    .map_err(|e| {
-        tracing::error!(guild_id = %guild_id, title = %title_err, error = %e, "audio decoder task panicked");
-        json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), path)
-    })?
-    .map_err(|e| {
-        tracing::error!(guild_id = %guild_id, title = %title_err, error = %e, "failed to start audio player");
-        json_error(StatusCode::BAD_REQUEST, &e.to_string(), path)
-    })?;
+    .await;
+
+    match decode_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::error!(guild_id = %guild_id, title = %title_err, error = %e, "failed to start audio player");
+            let msg = e.to_string();
+            emit_track_load_failed(
+                state,
+                guild_id,
+                proto_track,
+                msg.clone(),
+                "cantus_audio::AudioDecodeError",
+            );
+            return Err(json_error(StatusCode::BAD_REQUEST, &msg, path));
+        }
+        Err(e) => {
+            tracing::error!(guild_id = %guild_id, title = %title_err, error = %e, "audio decoder task panicked");
+            let msg = e.to_string();
+            emit_track_load_failed(
+                state,
+                guild_id,
+                proto_track,
+                msg.clone(),
+                "tokio::task::JoinError",
+            );
+            return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, &msg, path));
+        }
+    }
     info!(guild_id = %guild_id, title = %title, "started playing track");
     Ok(())
 }
