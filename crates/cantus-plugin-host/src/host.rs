@@ -254,6 +254,27 @@ impl PluginHost {
     }
 }
 
+fn lookup_plugin_config<'a>(
+    plugin_configs: &'a HashMap<String, serde_json::Value>,
+    manifest_name: &str,
+) -> Option<&'a serde_json::Value> {
+    if let Some(exact) = plugin_configs.get(manifest_name) {
+        return Some(exact);
+    }
+    plugin_configs
+        .iter()
+        .filter(|(key, _)| {
+            manifest_name.len() > key.len()
+                && manifest_name.starts_with(key.as_str())
+                && matches!(
+                    manifest_name.as_bytes().get(key.len()),
+                    Some(b'-' | b'_')
+                )
+        })
+        .max_by_key(|(key, _)| key.len())
+        .map(|(_, val)| val)
+}
+
 async fn load_manifest_plugin(
     host: &mut PluginHost,
     source_registry: &mut SourceManagerRegistry,
@@ -275,7 +296,7 @@ async fn load_manifest_plugin(
                 manifest,
                 command,
                 &workdir,
-                plugin_configs.get(&manifest.name),
+                lookup_plugin_config(plugin_configs, &manifest.name),
             )
             .await;
         }
@@ -300,7 +321,7 @@ async fn load_manifest_plugin(
             match WasmPluginHandle::load(
                 &manifest.name,
                 &wasm_path,
-                plugin_configs.get(&manifest.name),
+                lookup_plugin_config(plugin_configs, &manifest.name),
             )
             .await
             {
@@ -340,7 +361,7 @@ async fn load_manifest_plugin(
                 manifest,
                 &cmd,
                 path,
-                plugin_configs.get(&manifest.name),
+                lookup_plugin_config(plugin_configs, &manifest.name),
             )
             .await;
         }
