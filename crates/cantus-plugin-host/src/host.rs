@@ -128,18 +128,34 @@ async fn spawn_ipc_plugin(
     manifest: &PluginManifest,
     command: &[String],
     workdir: &Path,
-    plugin_config: Option<&serde_json::Value>,
+    plugin_configs: &HashMap<String, serde_json::Value>,
 ) {
+    let initial_config = lookup_plugin_config(plugin_configs, &manifest.name);
     match IpcPluginHandle::spawn(
         &manifest.name,
         command,
         workdir,
         &manifest.env,
-        plugin_config,
+        initial_config,
     )
     .await
     {
-        Ok(handle) => {
+        Ok(mut handle) => {
+            if initial_config.is_none()
+                && !handle.handshake.name.is_empty()
+                && let Some(late_cfg) = lookup_plugin_config(plugin_configs, &handle.handshake.name)
+            {
+                match handle.reconfigure(late_cfg).await {
+                    Ok(updated) => {
+                        if let Some(h) = Arc::get_mut(&mut handle) {
+                            h.handshake = updated;
+                        }
+                    }
+                    Err(e) => {
+                        error!(plugin = %handle.handshake.name, error = %e, "failed to apply config after handshake");
+                    }
+                }
+            }
             for src in &handle.handshake.source_names {
                 source_registry.register(Arc::new(IpcSourceManager::new(
                     src.clone(),
@@ -254,24 +270,35 @@ impl PluginHost {
     }
 }
 
+fn normalize_plugin_key(s: &str) -> String {
+    s.bytes()
+        .filter(|b| *b != b'-' && *b != b'_')
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
+}
+
 fn lookup_plugin_config<'a>(
     plugin_configs: &'a HashMap<String, serde_json::Value>,
-    manifest_name: &str,
+    name: &str,
 ) -> Option<&'a serde_json::Value> {
-    if let Some(exact) = plugin_configs.get(manifest_name) {
+    if let Some(exact) = plugin_configs.get(name) {
         return Some(exact);
     }
-    plugin_configs
+    if let Some((_, val)) = plugin_configs
         .iter()
         .filter(|(key, _)| {
-            manifest_name.len() > key.len()
-                && manifest_name.starts_with(key.as_str())
-                && matches!(
-                    manifest_name.as_bytes().get(key.len()),
-                    Some(b'-' | b'_')
-                )
+            name.len() > key.len()
+                && name.starts_with(key.as_str())
+                && matches!(name.as_bytes().get(key.len()), Some(b'-' | b'_'))
         })
         .max_by_key(|(key, _)| key.len())
+    {
+        return Some(val);
+    }
+    let norm = normalize_plugin_key(name);
+    plugin_configs
+        .iter()
+        .find(|(key, _)| normalize_plugin_key(key) == norm)
         .map(|(_, val)| val)
 }
 
@@ -296,7 +323,7 @@ async fn load_manifest_plugin(
                 manifest,
                 command,
                 &workdir,
-                lookup_plugin_config(plugin_configs, &manifest.name),
+                plugin_configs,
             )
             .await;
         }
@@ -361,7 +388,7 @@ async fn load_manifest_plugin(
                 manifest,
                 &cmd,
                 path,
-                lookup_plugin_config(plugin_configs, &manifest.name),
+                plugin_configs,
             )
             .await;
         }

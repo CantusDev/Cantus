@@ -114,6 +114,21 @@ impl IpcPluginHandle {
         Ok(val.get("result").cloned().unwrap_or(Value::Null))
     }
 
+    /// Sends an updated `handshake` config payload to a running IPC plugin.
+    ///
+    /// # Errors
+    /// Returns [`PluginHostError`] if the RPC call or response deserialization fails.
+    pub async fn reconfigure(&self, config: &Value) -> Result<HandshakeResponse, PluginHostError> {
+        let handshake_req = json!({
+            "method": "handshake",
+            "params": { "config": config }
+        });
+        let mut io = self.io.lock().await;
+        let resp = Self::rpc_call(&mut io, &handshake_req).await?;
+        drop(io);
+        Ok(serde_json::from_value(resp)?)
+    }
+
     pub async fn on_event(&self, json_payload: String) {
         let req = json!({ "method": "on_event", "params": json_payload });
         let mut io = self.io.lock().await;
