@@ -1,35 +1,32 @@
-# Cantus Polyglot Plugin SDK
+# Cantus Plugin SDK
 
-Cantus supports plugins written in **any language** via two complementary mechanisms:
+Cantus supports polyglot plugins under `plugins/<name>/` via `plugin.toml` manifests (or auto-detected compiled binaries, `.wasm`, and `.so`/`.dll`/`.dylib` files).
 
-## 1. Out-of-Process JSON-RPC Stdio Plugins (`ipc_stdio`)
-Ideal for **SourceManagers**, **Search providers**, and **Custom REST endpoints** (`/v4/plugins/<name>/*`).
+## 1. Out-of-Process JSON-RPC (`ipc_process`)
 
-- **Supported Languages**: **TypeScript (Bun / Node.js)**, **Rust**, **Python**, **Go** *(or any language that can read/write newline-delimited JSON on `stdin`/`stdout`)*.
-- **Discovery**: Place a folder in `plugins/<your-plugin>/` with `plugin.toml`:
+Ideal for **source managers**, **search providers**, and **custom REST endpoints** (`/v4/plugins/<name>/*`) in any language that reads/writes newline-delimited JSON on `stdin`/`stdout` (Rust, Go, Bun/TypeScript, Node.js, Python, etc.).
 
 ```toml
 name = "my-source-plugin"
 version = "0.1.0"
 author = "You"
-description = "Custom audio source in TypeScript/Python/Go/Rust"
-capabilities = ["source_manager"]
+description = "Custom audio source plugin"
+capabilities = ["source"]
 
 [runtime]
-kind = "ipc_stdio"
+kind = "ipc_process"
 command = ["bun", "run", "index.ts"]
 ```
 
-- **JSON-RPC Methods**:
-  - **`handshake`**: receives `params.config` from `cantus.toml` (`[plugins.<name>]`) and returns `{ "name", "version", "source_names": [...] }`.
-  - **`load_item`**: receives `params.identifier` and returns a Lavalink v4 `LoadResult` (`track`, `playlist`, `search`, `empty`, `error`). Plugins may leave `track.encoded` as `""` — `Cantus` automatically encodes `TrackInfo` into Lavalink v4 base64.
-  - **`open_stream`**: receives `params.identifier` (and `params.uri`) and returns `{ "url": "...", "hint_ext": "mp4" | "mkv", "headers": { ... } }` (`headers` is optional and forwarded by `Cantus` when fetching the stream).
+- **`handshake`** — receives `params.config` from `[plugins.<name>]` in `cantus.toml`, returns `{ "name", "version", "source_names": [...] }`
+- **`load_item`** — receives `params.identifier`, returns a Lavalink v4 `LoadResult` (`track`, `playlist`, `search`, `empty`, `error`); `track.encoded` may be `""` (Cantus encodes it automatically)
+- **`open_stream`** — receives `params.identifier` / `params.uri`, returns `{ "url", "hint_ext", "headers"? }`
 
-## 2. In-Process C ABI DSP Plugins (`dsp_cdylib`)
-Ideal for custom **20ms PCM audio filters** (`left`, `right` f32 planar buffers at 48kHz).
+## 2. In-Process C ABI DSP (`dsp_cdylib`)
 
-- **Header**: [`crates/cantus-plugin-api/include/cantus_dsp.h`](../crates/cantus-plugin-api/include/cantus_dsp.h)
-- **Supported Languages**: **Rust** (`#[no_mangle] extern "C"`), **C / C++**, **Zig**, **Go** (`cgo -buildmode=c-shared`).
+Ideal for real-time **20 ms PCM audio filters** (`left`, `right` `f32` planar buffers at 48 kHz) in Rust, C/C++, Zig, or Go (`cgo -buildmode=c-shared`).
+
+- **C Header**: [`crates/cantus-plugin-api/include/cantus_dsp.h`](../crates/cantus-plugin-api/include/cantus_dsp.h)
 
 ```toml
 name = "my-dsp-filter"
