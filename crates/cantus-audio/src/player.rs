@@ -11,20 +11,24 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
     TrackStart {
+        session_id: String,
         guild_id: String,
         track: Track,
     },
     TrackEnd {
+        session_id: String,
         guild_id: String,
         track: Track,
         reason: AudioTrackEndReason,
     },
     TrackException {
+        session_id: String,
         guild_id: String,
         track: Track,
         exception: Exception,
     },
     TrackStuck {
+        session_id: String,
         guild_id: String,
         track: Track,
         threshold_ms: u64,
@@ -40,6 +44,7 @@ struct ActiveTrack {
 }
 
 pub struct AudioPlayer {
+    session_id: String,
     guild_id: String,
     volume: i32,
     paused: bool,
@@ -66,12 +71,14 @@ impl AudioPlayer {
     /// # Errors
     /// Returns [`AudioDecodeError`] if the Opus encoder fails to initialize.
     pub fn new(
+        session_id: String,
         guild_id: String,
         plugin_factories: Arc<HashMap<String, Arc<dyn DspPluginFactory>>>,
         events_tx: mpsc::UnboundedSender<PlayerEvent>,
         track_stuck_threshold_ms: u64,
     ) -> Result<Self, AudioDecodeError> {
         Ok(Self {
+            session_id,
             guild_id,
             volume: 100,
             paused: false,
@@ -112,6 +119,7 @@ impl AudioPlayer {
     ) {
         if let Some(prev) = self.active.take() {
             let _ = self.events_tx.send(PlayerEvent::TrackEnd {
+                session_id: self.session_id.clone(),
                 guild_id: self.guild_id.clone(),
                 track: prev.track,
                 reason: AudioTrackEndReason::Replaced,
@@ -121,6 +129,7 @@ impl AudioPlayer {
         let pos = start_position_ms.unwrap_or(0);
         self.filter_chain.reset();
         let _ = self.events_tx.send(PlayerEvent::TrackStart {
+            session_id: self.session_id.clone(),
             guild_id: self.guild_id.clone(),
             track: track.clone(),
         });
@@ -137,6 +146,7 @@ impl AudioPlayer {
     pub fn stop(&mut self) {
         if let Some(prev) = self.active.take() {
             let _ = self.events_tx.send(PlayerEvent::TrackEnd {
+                session_id: self.session_id.clone(),
                 guild_id: self.guild_id.clone(),
                 track: prev.track,
                 reason: AudioTrackEndReason::Stopped,
@@ -240,6 +250,7 @@ impl AudioPlayer {
         {
             if let Some(finished) = self.active.take() {
                 let _ = self.events_tx.send(PlayerEvent::TrackEnd {
+                    session_id: self.session_id.clone(),
                     guild_id: self.guild_id.clone(),
                     track: finished.track,
                     reason: AudioTrackEndReason::Finished,
@@ -278,6 +289,7 @@ impl AudioPlayer {
             Ok(false) => {
                 if let Some(finished) = self.active.take() {
                     let _ = self.events_tx.send(PlayerEvent::TrackEnd {
+                        session_id: self.session_id.clone(),
                         guild_id: self.guild_id.clone(),
                         track: finished.track,
                         reason: AudioTrackEndReason::Finished,
@@ -293,6 +305,7 @@ impl AudioPlayer {
                 {
                     let threshold_ms = self.stuck_threshold_frames * FRAME_DURATION_MS;
                     let _ = self.events_tx.send(PlayerEvent::TrackException {
+                        session_id: self.session_id.clone(),
                         guild_id: self.guild_id.clone(),
                         track: stuck.track.clone(),
                         exception: Exception {
@@ -303,11 +316,13 @@ impl AudioPlayer {
                         },
                     });
                     let _ = self.events_tx.send(PlayerEvent::TrackStuck {
+                        session_id: self.session_id.clone(),
                         guild_id: self.guild_id.clone(),
                         track: stuck.track.clone(),
                         threshold_ms,
                     });
                     let _ = self.events_tx.send(PlayerEvent::TrackEnd {
+                        session_id: self.session_id.clone(),
                         guild_id: self.guild_id.clone(),
                         track: stuck.track,
                         reason: AudioTrackEndReason::LoadFailed,

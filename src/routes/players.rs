@@ -97,6 +97,7 @@ pub(super) struct UpdatePlayerQuery {
 fn apply_player_sync_updates(
     state: &AppState,
     sess_arc: &Mutex<ClientSession>,
+    session_id: &str,
     guild_id: &str,
     path: &str,
     body: &PlayerUpdate,
@@ -105,7 +106,7 @@ fn apply_player_sync_updates(
     let uid = sess.user_id.clone();
     if !sess.players.contains_key(guild_id) {
         let audio = state
-            .new_audio_player(guild_id.to_string())
+            .new_audio_player(session_id.to_string(), guild_id.to_string())
             .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, &e, path))?;
         sess.players.insert(
             guild_id.to_string(),
@@ -146,6 +147,7 @@ fn apply_player_sync_updates(
         if !same_voice {
             gp.voice_state = voice.clone();
             gp.voice_conn = Some(VoiceConnection::connect(
+                session_id.to_string(),
                 guild_id.to_string(),
                 uid,
                 voice.clone(),
@@ -167,12 +169,14 @@ fn apply_player_sync_updates(
 
 fn emit_track_load_failed(
     state: &AppState,
+    session_id: &str,
     guild_id: &str,
     track: Track,
     message: String,
     cause: &str,
 ) {
     let _ = state.player_events_tx.send(PlayerEvent::TrackException {
+        session_id: session_id.to_string(),
         guild_id: guild_id.to_string(),
         track: track.clone(),
         exception: Exception {
@@ -183,6 +187,7 @@ fn emit_track_load_failed(
         },
     });
     let _ = state.player_events_tx.send(PlayerEvent::TrackEnd {
+        session_id: session_id.to_string(),
         guild_id: guild_id.to_string(),
         track,
         reason: AudioTrackEndReason::LoadFailed,
@@ -192,6 +197,7 @@ fn emit_track_load_failed(
 async fn start_proto_track(
     state: &AppState,
     audio_player: &cantus_audio::SharedAudioPlayer,
+    session_id: &str,
     guild_id: &str,
     path: &str,
     proto_track: Track,
@@ -206,6 +212,7 @@ async fn start_proto_track(
             let msg = e.to_string();
             emit_track_load_failed(
                 state,
+                session_id,
                 guild_id,
                 proto_track,
                 msg.clone(),
@@ -222,6 +229,7 @@ async fn start_proto_track(
             let msg = e.to_string();
             emit_track_load_failed(
                 state,
+                session_id,
                 guild_id,
                 proto_track,
                 msg.clone(),
@@ -257,6 +265,7 @@ async fn start_proto_track(
             let msg = e.to_string();
             emit_track_load_failed(
                 state,
+                session_id,
                 guild_id,
                 proto_track,
                 msg.clone(),
@@ -269,6 +278,7 @@ async fn start_proto_track(
             let msg = e.to_string();
             emit_track_load_failed(
                 state,
+                session_id,
                 guild_id,
                 proto_track,
                 msg.clone(),
@@ -284,6 +294,7 @@ async fn start_proto_track(
 async fn resolve_and_play_track(
     state: &AppState,
     audio_player: &cantus_audio::SharedAudioPlayer,
+    session_id: &str,
     guild_id: &str,
     path: &str,
     no_replace: bool,
@@ -326,8 +337,16 @@ async fn resolve_and_play_track(
                     if let Omissible::Present(ud) = user_data_opt {
                         proto_track.user_data = ud;
                     }
-                    start_proto_track(state, audio_player, guild_id, path, proto_track, bounds)
-                        .await?;
+                    start_proto_track(
+                        state,
+                        audio_player,
+                        session_id,
+                        guild_id,
+                        path,
+                        proto_track,
+                        bounds,
+                    )
+                    .await?;
                 }
                 (Omissible::Omitted, Omissible::Present(identifier)) => {
                     let loaded = state.sources.load_item(&identifier).await;
@@ -348,8 +367,16 @@ async fn resolve_and_play_track(
                     if let Omissible::Present(ud) = user_data_opt {
                         proto_track.user_data = ud;
                     }
-                    start_proto_track(state, audio_player, guild_id, path, proto_track, bounds)
-                        .await?;
+                    start_proto_track(
+                        state,
+                        audio_player,
+                        session_id,
+                        guild_id,
+                        path,
+                        proto_track,
+                        bounds,
+                    )
+                    .await?;
                 }
                 (Omissible::Omitted, Omissible::Omitted) => {}
             }
@@ -397,15 +424,18 @@ pub(super) async fn update_player(
             .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found.", &path))?
     };
 
-    let audio_player = apply_player_sync_updates(&state, &sess_arc, &guild_id, &path, &body)?;
+    let audio_player =
+        apply_player_sync_updates(&state, &sess_arc, &session_id, &guild_id, &path, &body)?;
     let bg_state = Arc::clone(&state);
     let bg_audio = Arc::clone(&audio_player);
+    let bg_session = session_id.clone();
     let bg_guild = guild_id.clone();
     let bg_path = path;
     tokio::spawn(async move {
         if let Err(err) = resolve_and_play_track(
             &bg_state,
             &bg_audio,
+            &bg_session,
             &bg_guild,
             &bg_path,
             query.no_replace,

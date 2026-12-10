@@ -132,19 +132,19 @@ fn spawn_background_tasks(
         loop {
             tokio::select! {
                 Some(ev) = player_events_rx.recv() => {
-                    let (guild_id, emitted) = match ev {
-                        PlayerEvent::TrackStart { guild_id, track } => (guild_id.clone(), EmittedEvent::TrackStart { guild_id, track }),
-                        PlayerEvent::TrackEnd { guild_id, track, reason } => (guild_id.clone(), EmittedEvent::TrackEnd { guild_id, track, reason }),
-                        PlayerEvent::TrackException { guild_id, track, exception } => (guild_id.clone(), EmittedEvent::TrackException { guild_id, track, exception }),
-                        PlayerEvent::TrackStuck { guild_id, track, threshold_ms } => (guild_id.clone(), EmittedEvent::TrackStuck { guild_id, track, threshold_ms }),
+                    let (session_id, emitted) = match ev {
+                        PlayerEvent::TrackStart { session_id, guild_id, track } => (session_id, EmittedEvent::TrackStart { guild_id, track }),
+                        PlayerEvent::TrackEnd { session_id, guild_id, track, reason } => (session_id, EmittedEvent::TrackEnd { guild_id, track, reason }),
+                        PlayerEvent::TrackException { session_id, guild_id, track, exception } => (session_id, EmittedEvent::TrackException { guild_id, track, exception }),
+                        PlayerEvent::TrackStuck { session_id, guild_id, track, threshold_ms } => (session_id, EmittedEvent::TrackStuck { guild_id, track, threshold_ms }),
                     };
-                    ev_state.broadcast_player_event(&guild_id, emitted);
+                    ev_state.send_player_event(&session_id, emitted);
                 }
                 Some(vev) = voice_events_rx.recv() => {
-                    let VoiceEvent::WebSocketClosed { guild_id, code, reason, by_remote } = vev;
+                    let VoiceEvent::WebSocketClosed { session_id, guild_id, code, reason, by_remote } = vev;
                     {
                         let sessions = ev_state.sessions.read();
-                        for sess in sessions.values() {
+                        if let Some(sess) = sessions.get(&session_id) {
                             let mut guard = sess.lock();
                             if let Some(gp) = guard.players.get_mut(&guild_id)
                                 && gp.voice_conn.as_ref().is_some_and(|c| !c.is_connected())
@@ -153,7 +153,7 @@ fn spawn_background_tasks(
                             }
                         }
                     }
-                    ev_state.broadcast_player_event(&guild_id, EmittedEvent::WebSocketClosed { guild_id: guild_id.clone(), code, reason, by_remote });
+                    ev_state.send_player_event(&session_id, EmittedEvent::WebSocketClosed { guild_id, code, reason, by_remote });
                 }
                 else => break,
             }

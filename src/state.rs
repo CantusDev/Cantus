@@ -128,28 +128,29 @@ impl AppState {
         }
     }
 
-    pub fn broadcast_player_event(&self, guild_id: &str, event: EmittedEvent) {
+    pub fn send_player_event(&self, session_id: &str, event: EmittedEvent) {
         let msg = Message::Event(Box::new(event));
-        let sessions = self.sessions.read();
-        for sess in sessions.values() {
-            let guard = sess.lock();
-            if guard.players.contains_key(guild_id) {
-                guard.send_ws(msg.clone());
-            }
+        let session = self.sessions.read().get(session_id).cloned();
+        if let Some(sess) = session {
+            sess.lock().send_ws(msg.clone());
         }
-        drop(sessions);
         let host = Arc::clone(&self.plugin_host);
         tokio::spawn(async move {
             host.dispatch_event(&msg).await;
         });
     }
 
-    /// Creates a new [`SharedAudioPlayer`] for the given guild.
+    /// Creates a new [`SharedAudioPlayer`] for the given session and guild.
     ///
     /// # Errors
     /// Returns an error string if the Opus encoder or audio player fails to initialize.
-    pub fn new_audio_player(&self, guild_id: String) -> Result<SharedAudioPlayer, String> {
+    pub fn new_audio_player(
+        &self,
+        session_id: String,
+        guild_id: String,
+    ) -> Result<SharedAudioPlayer, String> {
         let player = AudioPlayer::new(
+            session_id,
             guild_id,
             Arc::new(self.plugin_host.dsp_factories.clone()),
             self.player_events_tx.clone(),

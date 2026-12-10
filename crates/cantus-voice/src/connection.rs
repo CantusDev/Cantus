@@ -30,6 +30,7 @@ pub struct VoiceConnection {
 
 impl VoiceConnection {
     pub fn connect(
+        session_id: String,
         guild_id: String,
         user_id: String,
         voice_state: VoiceState,
@@ -46,6 +47,7 @@ impl VoiceConnection {
 
         tokio::spawn(async move {
             run_voice_session(VoiceSessionConfig {
+                session_id,
                 guild_id: gid,
                 user_id,
                 voice_state,
@@ -182,6 +184,7 @@ async fn handle_ready_op(
 }
 
 struct VoiceSessionCtx<'a> {
+    session_id: &'a str,
     guild_id: &'a str,
     player: &'a SharedAudioPlayer,
     dave: &'a Arc<Mutex<DaveManager>>,
@@ -290,6 +293,7 @@ type VoiceWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn connect_and_identify(
+    session_id: &str,
     guild_id: &str,
     user_id: &str,
     voice_state: &VoiceState,
@@ -309,6 +313,7 @@ async fn connect_and_identify(
         Err(e) => {
             error!(guild_id = %guild_id, error = %e, "failed to connect voice websocket");
             let _ = events_tx.send(VoiceEvent::WebSocketClosed {
+                session_id: session_id.to_string(),
                 guild_id: guild_id.to_string(),
                 code: 4000,
                 reason: e.to_string(),
@@ -448,6 +453,7 @@ async fn handle_ws_msg(
             });
             warn!(guild_id = %ctx.guild_id, code, reason = %reason, "voice websocket closed by remote");
             let _ = events_tx.send(VoiceEvent::WebSocketClosed {
+                session_id: ctx.session_id.to_string(),
                 guild_id: ctx.guild_id.to_string(),
                 code,
                 reason,
@@ -457,6 +463,7 @@ async fn handle_ws_msg(
         }
         Err(e) => {
             let _ = events_tx.send(VoiceEvent::WebSocketClosed {
+                session_id: ctx.session_id.to_string(),
                 guild_id: ctx.guild_id.to_string(),
                 code: 1006,
                 reason: e.to_string(),
@@ -469,6 +476,7 @@ async fn handle_ws_msg(
 }
 
 struct VoiceSessionConfig {
+    session_id: String,
     guild_id: String,
     user_id: String,
     voice_state: VoiceState,
@@ -482,6 +490,7 @@ struct VoiceSessionConfig {
 async fn run_voice_session(config: VoiceSessionConfig) {
     let mut shutdown_rx = config.shutdown_rx;
     let Some(ws_stream) = connect_and_identify(
+        &config.session_id,
         &config.guild_id,
         &config.user_id,
         &config.voice_state,
@@ -553,6 +562,7 @@ async fn run_voice_session(config: VoiceSessionConfig) {
             msg = ws_rx.next() => {
                 let Some(msg) = msg else {
                     let _ = config.events_tx.send(VoiceEvent::WebSocketClosed {
+                        session_id: config.session_id.clone(),
                         guild_id: config.guild_id.clone(),
                         code: 1006,
                         reason: "voice websocket closed".into(),
@@ -562,6 +572,7 @@ async fn run_voice_session(config: VoiceSessionConfig) {
                 };
 
                 let ctx = VoiceSessionCtx {
+                    session_id: &config.session_id,
                     guild_id: &config.guild_id,
                     player: &config.player,
                     dave: &dave,

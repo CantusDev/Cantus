@@ -110,7 +110,14 @@ fn wav_decode_and_opus_encode_pipeline() {
 fn audio_player_lifecycle_emits_start_and_end() {
     let wav = make_sine_wav(440, 60);
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut player = AudioPlayer::new("999".into(), Arc::new(HashMap::new()), tx, 5000).unwrap();
+    let mut player = AudioPlayer::new(
+        "session".into(),
+        "999".into(),
+        Arc::new(HashMap::new()),
+        tx,
+        5000,
+    )
+    .unwrap();
 
     let track = Track {
         encoded: "test".into(),
@@ -142,10 +149,17 @@ fn audio_player_lifecycle_emits_start_and_end() {
     }
     assert_eq!(opus_packets, 3); // 60ms / 20ms = 3 frames
 
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        PlayerEvent::TrackStart { .. }
-    ));
+    match rx.try_recv().unwrap() {
+        PlayerEvent::TrackStart {
+            session_id,
+            guild_id,
+            ..
+        } => {
+            assert_eq!(session_id, "session");
+            assert_eq!(guild_id, "999");
+        }
+        other => panic!("expected TrackStart, got {other:?}"),
+    }
     assert!(matches!(
         rx.try_recv().unwrap(),
         PlayerEvent::TrackEnd { .. }
