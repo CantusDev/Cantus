@@ -68,7 +68,7 @@ pub(crate) async fn fetch_audio_stream(
     let url = resp
         .get("url")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| SourceError::Internal("plugin open_stream missing url".into()))?;
+        .ok_or_else(|| SourceError::Internal(format!("plugin open_stream missing url for {identifier}"))) ?;
 
     let is_hls = resp
         .get("is_hls")
