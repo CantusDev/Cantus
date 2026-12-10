@@ -34,9 +34,10 @@ pub(crate) fn ensure_load_result_encoded(result: &mut LoadResult) -> Result<(), 
     match result {
         LoadResult::Track(track) => ensure_track_encoded(track),
         LoadResult::Search(tracks) => tracks.iter_mut().try_for_each(ensure_track_encoded),
-        LoadResult::Playlist(playlist) => {
-            playlist.tracks.iter_mut().try_for_each(ensure_track_encoded)
-        }
+        LoadResult::Playlist(playlist) => playlist
+            .tracks
+            .iter_mut()
+            .try_for_each(ensure_track_encoded),
         LoadResult::Empty(_) | LoadResult::Error(_) => Ok(()),
     }
 }
@@ -82,7 +83,10 @@ pub(crate) async fn fetch_audio_stream(
         }
     } else if url.contains("googlevideo.com") {
         headers.push(("Origin".to_string(), "https://www.youtube.com".to_string()));
-        headers.push(("Referer".to_string(), "https://www.youtube.com/".to_string()));
+        headers.push((
+            "Referer".to_string(),
+            "https://www.youtube.com/".to_string(),
+        ));
     }
     if is_hls {
         let hls_hint = match hint_ext.as_deref() {
@@ -251,7 +255,9 @@ pub(crate) async fn resolve_open_stream(
                 }
             }
         }
-        return Err(SourceError::Internal("no mirror provider matched track".into()));
+        return Err(SourceError::Internal(
+            "no mirror provider matched track".into(),
+        ));
     }
     fetch_audio_stream(http, &original.identifier, resp).await
 }

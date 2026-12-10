@@ -103,21 +103,6 @@ impl AudioPlayer {
         Ok(())
     }
 
-    pub fn play_opened(
-        &mut self,
-        track: Track,
-        source: Box<dyn symphonia::core::io::MediaSource>,
-        hint_ext: Option<&str>,
-        url: Option<String>,
-        headers: Vec<(String, String)>,
-        start_position_ms: Option<u64>,
-        end_time_ms: Option<u64>,
-    ) -> Result<(), AudioDecodeError> {
-        let decoder = open_decoder(source, hint_ext, url, headers, start_position_ms)?;
-        self.play_decoder(track, decoder, start_position_ms, end_time_ms);
-        Ok(())
-    }
-
     pub fn play_decoder(
         &mut self,
         track: Track,

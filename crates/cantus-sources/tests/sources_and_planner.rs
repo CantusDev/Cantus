@@ -51,6 +51,8 @@ async fn local_source_manager_returns_empty_for_missing_file() {
     reg.register(Arc::new(LocalAudioSourceManager));
     assert_eq!(reg.source_names(), vec!["local"]);
 
-    let res = reg.load_item("/tmp/cantus_nonexistent_audio_12345.mp3").await;
+    let res = reg
+        .load_item("/tmp/cantus_nonexistent_audio_12345.mp3")
+        .await;
     assert_eq!(res, cantus_protocol::LoadResult::empty());
 }

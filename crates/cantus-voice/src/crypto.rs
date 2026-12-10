@@ -146,7 +146,10 @@ pub fn parse_ip_discovery_response(pkt: &[u8]) -> Option<(String, u16)> {
         return None;
     }
     let ip_bytes = &pkt[8..72];
-    let nul_pos = ip_bytes.iter().position(|&b| b == 0).unwrap_or(ip_bytes.len());
+    let nul_pos = ip_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(ip_bytes.len());
     let ip = std::str::from_utf8(&ip_bytes[..nul_pos]).ok()?.to_string();
     let port = u16::from_be_bytes([pkt[72], pkt[73]]);
     Some((ip, port))

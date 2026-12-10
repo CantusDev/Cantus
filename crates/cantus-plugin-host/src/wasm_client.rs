@@ -124,7 +124,10 @@ impl WasmPluginHandle {
                 "env",
                 "http_request",
                 |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> i64 {
-                    let Some(mem) = caller.get_export("memory").and_then(wasmi::Extern::into_memory) else {
+                    let Some(mem) = caller
+                        .get_export("memory")
+                        .and_then(wasmi::Extern::into_memory)
+                    else {
                         return 0;
                     };
                     let Ok(buf_len) = usize::try_from(len) else {

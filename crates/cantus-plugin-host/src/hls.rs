@@ -189,7 +189,10 @@ async fn run_hls_fetcher(
 ) {
     tracing::debug!("HLS fetcher started");
     let master_body = fetch_text(&http, &manifest_url, &headers).await;
-    tracing::debug!(has_body = master_body.is_some(), "HLS master fetch completed");
+    tracing::debug!(
+        has_body = master_body.is_some(),
+        "HLS master fetch completed"
+    );
     let media_url = if let Some(body) = master_body
         && (body.contains("#EXT-X-STREAM-INF") || body.contains("#EXT-X-MEDIA"))
         && let Some(sub) = pick_media_playlist(&manifest_url, &body)

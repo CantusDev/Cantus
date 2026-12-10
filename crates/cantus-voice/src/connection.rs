@@ -45,16 +45,16 @@ impl VoiceConnection {
         let gid = guild_id.clone();
 
         tokio::spawn(async move {
-            run_voice_session(
-                gid,
+            run_voice_session(VoiceSessionConfig {
+                guild_id: gid,
                 user_id,
                 voice_state,
                 player,
                 events_tx,
-                conn_flag,
-                ping_ref,
+                connected: conn_flag,
+                ping_ms: ping_ref,
                 shutdown_rx,
-            )
+            })
             .await;
         });
 
@@ -128,8 +128,22 @@ async fn handle_ready_op(
         .map_or([0u8; 16], |d| d.as_nanos().to_le_bytes());
     let rtc_connection_id = format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-8{:01x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[15], b[14], b[13], b[12], b[11], b[10], b[9] & 0x0f, b[8],
-        b[7] & 0x0f, b[6], b[5], b[4], b[3], b[2], b[1], b[0],
+        b[15],
+        b[14],
+        b[13],
+        b[12],
+        b[11],
+        b[10],
+        b[9] & 0x0f,
+        b[8],
+        b[7] & 0x0f,
+        b[6],
+        b[5],
+        b[4],
+        b[3],
+        b[2],
+        b[1],
+        b[0],
     );
     let select = json!({
         "op": 1,
@@ -230,9 +244,8 @@ fn handle_dave_json_op(
     op: u8,
     d: &Value,
 ) {
-    let u16_field = |k: &str| {
-        u16::try_from(d.get(k).and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0)
-    };
+    let u16_field =
+        |k: &str| u16::try_from(d.get(k).and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0);
     match op {
         11 => {
             if let Some(ids) = d.get("user_ids").and_then(Value::as_array) {
@@ -245,27 +258,36 @@ fn handle_dave_json_op(
             }
         }
         13 => {
-            if let Some(uid) = d.get("user_id").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(uid) = d
+                .get("user_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 dave.lock().remove_user(uid);
             }
         }
         21 => {
-            let outgoing = dave.lock().on_prepare_transition(u16_field("transition_id"), u16_field("protocol_version"));
+            let outgoing = dave
+                .lock()
+                .on_prepare_transition(u16_field("transition_id"), u16_field("protocol_version"));
             send_dave_outgoing(out_tx, outgoing);
         }
-        22 => dave.lock().on_execute_transition(u16_field("transition_id")),
+        22 => dave
+            .lock()
+            .on_execute_transition(u16_field("transition_id")),
         24 => {
             let epoch = d.get("epoch").and_then(Value::as_u64).unwrap_or(0);
-            let outgoing = dave.lock().on_prepare_epoch(epoch, u16_field("protocol_version"));
+            let outgoing = dave
+                .lock()
+                .on_prepare_epoch(epoch, u16_field("protocol_version"));
             send_dave_outgoing(out_tx, outgoing);
         }
         _ => {}
     }
 }
 
-type VoiceWsStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type VoiceWsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn connect_and_identify(
     guild_id: &str,
@@ -341,10 +363,8 @@ async fn handle_text_payload(
             if let Ok(hello) = serde_json::from_value::<HelloData>(payload.d) {
                 st.heartbeat_interval_ms = Some(hello.heartbeat_interval);
                 let interval = Duration::from_millis(hello.heartbeat_interval);
-                st.hb_timer = tokio::time::interval_at(
-                    tokio::time::Instant::now() + interval,
-                    interval,
-                );
+                st.hb_timer =
+                    tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
                 st.hb_timer
                     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             }
@@ -353,8 +373,7 @@ async fn handle_text_payload(
             let Ok(ready) = serde_json::from_value::<ReadyData>(payload.d) else {
                 return true;
             };
-            let Some((ssrc, mode, sock)) =
-                handle_ready_op(ctx.guild_id, ready, ctx.out_tx).await
+            let Some((ssrc, mode, sock)) = handle_ready_op(ctx.guild_id, ready, ctx.out_tx).await
             else {
                 return false;
             };
@@ -424,8 +443,9 @@ async fn handle_ws_msg(
             true
         }
         Ok(WsMessage::Close(frame)) => {
-            let (code, reason) = frame
-                .map_or((1000, String::new()), |f| (f.code.into(), f.reason.to_string()));
+            let (code, reason) = frame.map_or((1000, String::new()), |f| {
+                (f.code.into(), f.reason.to_string())
+            });
             warn!(guild_id = %ctx.guild_id, code, reason = %reason, "voice websocket closed by remote");
             let _ = events_tx.send(VoiceEvent::WebSocketClosed {
                 guild_id: ctx.guild_id.to_string(),
@@ -448,8 +468,7 @@ async fn handle_ws_msg(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_voice_session(
+struct VoiceSessionConfig {
     guild_id: String,
     user_id: String,
     voice_state: VoiceState,
@@ -457,20 +476,30 @@ async fn run_voice_session(
     events_tx: mpsc::UnboundedSender<VoiceEvent>,
     connected: Arc<AtomicBool>,
     ping_ms: Arc<AtomicI64>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let Some(ws_stream) = connect_and_identify(&guild_id, &user_id, &voice_state, &events_tx).await
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+async fn run_voice_session(config: VoiceSessionConfig) {
+    let mut shutdown_rx = config.shutdown_rx;
+    let Some(ws_stream) = connect_and_identify(
+        &config.guild_id,
+        &config.user_id,
+        &config.voice_state,
+        &config.events_tx,
+    )
+    .await
     else {
         return;
     };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    let uid_num = user_id.parse::<u64>().unwrap_or(0);
-    let cid_num = voice_state
+    let uid_num = config.user_id.parse::<u64>().unwrap_or(0);
+    let cid_num = config
+        .voice_state
         .channel_id
         .as_deref()
         .and_then(|c| c.parse::<u64>().ok())
-        .unwrap_or_else(|| guild_id.parse::<u64>().unwrap_or(0));
+        .unwrap_or_else(|| config.guild_id.parse::<u64>().unwrap_or(0));
     let dave = Arc::new(Mutex::new(DaveManager::new(uid_num, cid_num)));
     let speaking_active = Arc::new(AtomicBool::new(false));
 
@@ -523,8 +552,8 @@ async fn run_voice_session(
             }
             msg = ws_rx.next() => {
                 let Some(msg) = msg else {
-                    let _ = events_tx.send(VoiceEvent::WebSocketClosed {
-                        guild_id: guild_id.clone(),
+                    let _ = config.events_tx.send(VoiceEvent::WebSocketClosed {
+                        guild_id: config.guild_id.clone(),
                         code: 1006,
                         reason: "voice websocket closed".into(),
                         by_remote: true,
@@ -533,22 +562,22 @@ async fn run_voice_session(
                 };
 
                 let ctx = VoiceSessionCtx {
-                    guild_id: &guild_id,
-                    player: &player,
+                    guild_id: &config.guild_id,
+                    player: &config.player,
                     dave: &dave,
-                    connected: &connected,
+                    connected: &config.connected,
                     speaking_active: &speaking_active,
                     out_tx: &out_tx,
                     shutdown_rx: &shutdown_rx,
                 };
-                if !handle_ws_msg(&ctx, &events_tx, &ping_ms, &mut st, msg).await {
+                if !handle_ws_msg(&ctx, &config.events_tx, &config.ping_ms, &mut st, msg).await {
                     break;
                 }
             }
         }
     }
 
-    connected.store(false, Ordering::Relaxed);
+    config.connected.store(false, Ordering::Relaxed);
     if let Some(h) = st.sender_handle {
         h.abort();
     }

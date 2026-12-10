@@ -29,7 +29,8 @@ pub struct OpenedAudioStream {
 pub trait SourceManager: Send + Sync {
     fn source_name(&self) -> &str;
     async fn load_item(&self, identifier: &str) -> Result<Option<LoadResult>, SourceError>;
-    async fn open_stream(&self, track: &DecodedTrackData) -> Result<OpenedAudioStream, SourceError>;
+    async fn open_stream(&self, track: &DecodedTrackData)
+    -> Result<OpenedAudioStream, SourceError>;
     async fn load_search(
         &self,
         _query: &str,
@@ -125,9 +126,7 @@ impl SourceManagerRegistry {
                 }],
                 ..SearchResult::default()
             })),
-            LoadResult::Error(err) => {
-                Err(SourceError::Internal(err.message.unwrap_or(err.cause)))
-            }
+            LoadResult::Error(err) => Err(SourceError::Internal(err.message.unwrap_or(err.cause))),
             _ => Ok(None),
         }
     }

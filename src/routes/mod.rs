@@ -47,7 +47,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .delete(players::destroy_player),
         )
         .route("/v4/routeplanner/status", get(routeplanner_status))
-        .route("/v4/routeplanner/free/address", post(routeplanner_free_addr))
+        .route(
+            "/v4/routeplanner/free/address",
+            post(routeplanner_free_addr),
+        )
         .route("/v4/routeplanner/free/all", post(routeplanner_free_all))
         .route("/v4/plugins/{plugin}/{*path}", any(plugin_http_proxy))
         .route("/v4/websocket", get(ws::ws_handler))
@@ -62,9 +65,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         router = router.route(&ep, get(get_metrics));
     }
 
-    router
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+    router.layer(TraceLayer::new_for_http()).with_state(state)
 }
 
 async fn auth_middleware(
@@ -165,10 +166,14 @@ async fn get_stats(State(state): State<Arc<AppState>>) -> Json<cantus_protocol::
 }
 
 async fn routeplanner_status(State(state): State<Arc<AppState>>) -> Response {
-    state.route_planner.as_ref().and_then(|rp| rp.status()).map_or_else(
-        || StatusCode::NO_CONTENT.into_response(),
-        |st| Json(st).into_response(),
-    )
+    state
+        .route_planner
+        .as_ref()
+        .and_then(|rp| rp.status())
+        .map_or_else(
+            || StatusCode::NO_CONTENT.into_response(),
+            |st| Json(st).into_response(),
+        )
 }
 
 async fn routeplanner_free_addr(

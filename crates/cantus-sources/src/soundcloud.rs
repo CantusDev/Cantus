@@ -130,7 +130,10 @@ impl SoundCloudAudioSourceManager {
             identifier: id_str.clone(),
             is_stream: false,
             uri: Some(t.permalink_url.clone()),
-            artwork_url: t.artwork_url.as_deref().map(|u| u.replace("-large.", "-t500x500.")),
+            artwork_url: t
+                .artwork_url
+                .as_deref()
+                .map(|u| u.replace("-large.", "-t500x500.")),
             isrc: None,
             source_name: "soundcloud".into(),
             source_details: Vec::new(),
@@ -151,7 +154,10 @@ impl SoundCloudAudioSourceManager {
                 title: t.title.clone(),
                 uri: Some(t.permalink_url.clone()),
                 source_name: "soundcloud".into(),
-                artwork_url: t.artwork_url.as_deref().map(|u| u.replace("-large.", "-t500x500.")),
+                artwork_url: t
+                    .artwork_url
+                    .as_deref()
+                    .map(|u| u.replace("-large.", "-t500x500.")),
                 isrc: None,
             },
             plugin_info: serde_json::Map::default(),
@@ -329,7 +335,10 @@ impl SourceManager for SoundCloudAudioSourceManager {
         Ok(Some(LoadResult::Track(Self::to_protocol_track(&sc_track)?)))
     }
 
-    async fn open_stream(&self, track: &DecodedTrackData) -> Result<OpenedAudioStream, SourceError> {
+    async fn open_stream(
+        &self,
+        track: &DecodedTrackData,
+    ) -> Result<OpenedAudioStream, SourceError> {
         let cid = self.get_client_id().await?;
         let api_url = url::Url::parse_with_params(
             &format!("https://api-v2.soundcloud.com/tracks/{}", track.identifier),
@@ -346,22 +355,20 @@ impl SourceManager for SoundCloudAudioSourceManager {
             .await
             .map_err(|e| SourceError::Http(e.to_string()))?;
 
-        let transcodings = sc_track
-            .media
-            .map(|m| m.transcodings)
-            .unwrap_or_default();
+        let transcodings = sc_track.media.map(|m| m.transcodings).unwrap_or_default();
 
         // Prefer full non-DRM tracks; avoid preview/snipped transcodings.
         let full = |t: &ScTranscoding| {
-            !t.drm
-                && !t.snipped
-                && t.encryption_type.as_deref().is_none_or(str::is_empty)
+            !t.drm && !t.snipped && t.encryption_type.as_deref().is_none_or(str::is_empty)
         };
 
         let hls_fmp4 = transcodings.iter().find(|t| {
             full(t)
                 && t.format.protocol == "hls"
-                && t.format.mime_type.to_ascii_lowercase().contains("audio/mp4")
+                && t.format
+                    .mime_type
+                    .to_ascii_lowercase()
+                    .contains("audio/mp4")
         });
 
         if let Some(transcoding) = hls_fmp4 {

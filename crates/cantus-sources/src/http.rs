@@ -40,7 +40,12 @@ impl HttpAudioSourceManager {
 
     fn guess_ext(url: &str, content_type: Option<&str>) -> Option<String> {
         if let Some(ct) = content_type {
-            let ct = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
+            let ct = ct
+                .split(';')
+                .next()
+                .unwrap_or(ct)
+                .trim()
+                .to_ascii_lowercase();
             match ct.as_str() {
                 "audio/mpeg" | "audio/mp3" => return Some("mp3".into()),
                 "audio/ogg" | "application/ogg" => return Some("ogg".into()),
@@ -183,7 +188,10 @@ impl SourceManager for HttpAudioSourceManager {
         }
         let title = Url::parse(identifier)
             .ok()
-            .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)))
+            .and_then(|u| {
+                u.path_segments()
+                    .and_then(|mut s| s.next_back().map(str::to_string))
+            })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Unknown title".into());
 
@@ -191,7 +199,10 @@ impl SourceManager for HttpAudioSourceManager {
         Ok(Some(LoadResult::Track(track)))
     }
 
-    async fn open_stream(&self, track: &DecodedTrackData) -> Result<OpenedAudioStream, SourceError> {
+    async fn open_stream(
+        &self,
+        track: &DecodedTrackData,
+    ) -> Result<OpenedAudioStream, SourceError> {
         let url = track.uri.as_deref().unwrap_or(&track.identifier);
         let resp = self
             .client

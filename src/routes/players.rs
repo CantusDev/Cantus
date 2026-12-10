@@ -292,10 +292,14 @@ async fn resolve_and_play_track(
     let track_action = match body.track {
         Omissible::Present(t) => Some((t.encoded, t.identifier, t.user_data)),
         Omissible::Omitted => match (body.encoded_track, body.identifier) {
-            (Omissible::Present(enc), id) => Some((Omissible::Present(enc), id, Omissible::Omitted)),
-            (Omissible::Omitted, Omissible::Present(id)) => {
-                Some((Omissible::Omitted, Omissible::Present(id), Omissible::Omitted))
+            (Omissible::Present(enc), id) => {
+                Some((Omissible::Present(enc), id, Omissible::Omitted))
             }
+            (Omissible::Omitted, Omissible::Present(id)) => Some((
+                Omissible::Omitted,
+                Omissible::Present(id),
+                Omissible::Omitted,
+            )),
             (Omissible::Omitted, Omissible::Omitted) => None,
         },
     };
@@ -304,7 +308,9 @@ async fn resolve_and_play_track(
         let already_playing = audio_player.lock().current_track().is_some();
         if !(no_replace && already_playing) {
             let bounds = (
-                body.position.into_option().map(|p| p.max(0).cast_unsigned()),
+                body.position
+                    .into_option()
+                    .map(|p| p.max(0).cast_unsigned()),
                 body.end_time
                     .into_option()
                     .flatten()
@@ -328,7 +334,9 @@ async fn resolve_and_play_track(
                     let mut proto_track = match loaded {
                         LoadResult::Track(t) => t,
                         LoadResult::Search(mut list) if !list.is_empty() => list.remove(0),
-                        LoadResult::Playlist(mut pl) if !pl.tracks.is_empty() => pl.tracks.remove(0),
+                        LoadResult::Playlist(mut pl) if !pl.tracks.is_empty() => {
+                            pl.tracks.remove(0)
+                        }
                         _ => {
                             return Err(json_error(
                                 StatusCode::BAD_REQUEST,
@@ -412,7 +420,10 @@ pub(super) async fn update_player(
     let sess = sess_arc.lock();
     let gp = sess.players.get(&guild_id).unwrap();
     if gp.audio.lock().current_track().is_some()
-        && !gp.voice_conn.as_ref().is_some_and(cantus_voice::VoiceConnection::is_connected)
+        && !gp
+            .voice_conn
+            .as_ref()
+            .is_some_and(cantus_voice::VoiceConnection::is_connected)
     {
         warn!(guild_id = %guild_id, "track is playing but voice connection is not ready yet");
     }

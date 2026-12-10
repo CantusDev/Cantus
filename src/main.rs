@@ -8,6 +8,7 @@ use cantus_sources::{
     SoundCloudAudioSourceManager, SourceManagerRegistry,
 };
 use cantus_voice::VoiceEvent;
+use parking_lot::Mutex;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -45,56 +46,67 @@ fn build_sources(cfg: &config::AppConfig, http_client: &reqwest::Client) -> Sour
     sources
 }
 
-fn spawn_background_tasks(
-    state: Arc<state::AppState>,
-    player_interval_secs: u64,
-    mut player_events_rx: mpsc::UnboundedReceiver<PlayerEvent>,
-    mut voice_events_rx: mpsc::UnboundedReceiver<VoiceEvent>,
-) {
-    let cleanup_state = Arc::clone(&state);
+fn collect_expired_sessions(
+    state: &Arc<state::AppState>,
+) -> Vec<(String, Arc<Mutex<state::ClientSession>>)> {
+    let mut to_remove = Vec::new();
+    let sessions = state.sessions.read();
+    for (id, sess) in sessions.iter() {
+        let g = sess.lock();
+        if g.ws_tx.is_some() {
+            continue;
+        }
+        let timeout = if g.resuming { g.timeout_secs } else { 0 };
+        let expired = g
+            .disconnected_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(timeout));
+        drop(g);
+        if expired {
+            to_remove.push((id.clone(), Arc::clone(sess)));
+        }
+    }
+    drop(sessions);
+    to_remove
+}
+
+fn take_expired_session(
+    state: &Arc<state::AppState>,
+    id: &str,
+    sess: &Arc<Mutex<state::ClientSession>>,
+) -> Option<HashMap<String, state::GuildPlayer>> {
+    let players = {
+        let mut sessions = state.sessions.write();
+        let cur = sessions.get(id)?;
+        if !Arc::ptr_eq(cur, sess) {
+            return None;
+        }
+        let mut g = cur.lock();
+        if g.ws_tx.is_some() {
+            return None;
+        }
+        let timeout = if g.resuming { g.timeout_secs } else { 0 };
+        let expired = g
+            .disconnected_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(timeout));
+        if !expired {
+            return None;
+        }
+        let players = std::mem::take(&mut g.players);
+        drop(g);
+        sessions.remove(id);
+        players
+    };
+    Some(players)
+}
+
+fn spawn_session_cleanup(state: Arc<state::AppState>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
-            let mut to_remove = Vec::new();
-            {
-                let sessions = cleanup_state.sessions.read();
-                for (id, sess) in sessions.iter() {
-                    let g = sess.lock();
-                    if g.ws_tx.is_some() {
-                        continue;
-                    }
-                    let timeout = if g.resuming { g.timeout_secs } else { 0 };
-                    let expired = g
-                        .disconnected_at
-                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(timeout));
-                    if expired {
-                        to_remove.push((id.clone(), Arc::clone(sess)));
-                    }
-                }
-            }
-            for (id, sess) in to_remove {
-                let players = {
-                    let mut sessions = cleanup_state.sessions.write();
-                    let Some(cur) = sessions.get(&id) else { continue; };
-                    if !Arc::ptr_eq(cur, &sess) {
-                        continue;
-                    }
-                    let mut g = cur.lock();
-                    if g.ws_tx.is_some() {
-                        continue;
-                    }
-                    let timeout = if g.resuming { g.timeout_secs } else { 0 };
-                    let expired = g
-                        .disconnected_at
-                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(timeout));
-                    if !expired {
-                        continue;
-                    }
-                    let players = std::mem::take(&mut g.players);
-                    drop(g);
-                    sessions.remove(&id);
-                    players
+            for (id, sess) in collect_expired_sessions(&state) {
+                let Some(players) = take_expired_session(&state, &id, &sess) else {
+                    continue;
                 };
                 for (_, gp) in players {
                     gp.audio.lock().stop();
@@ -105,6 +117,15 @@ fn spawn_background_tasks(
             }
         }
     });
+}
+
+fn spawn_background_tasks(
+    state: Arc<state::AppState>,
+    player_interval_secs: u64,
+    mut player_events_rx: mpsc::UnboundedReceiver<PlayerEvent>,
+    mut voice_events_rx: mpsc::UnboundedReceiver<VoiceEvent>,
+) {
+    spawn_session_cleanup(Arc::clone(&state));
 
     let ev_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -195,7 +216,11 @@ async fn async_main() {
     tracing_subscriber::registry()
         .with(env_filter)
         .with(tracing_subscriber::fmt::layer())
-        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(file_writer))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(file_writer),
+        )
         .init();
 
     let cfg = config::AppConfig::load_or_default(Path::new("cantus.toml"));
@@ -226,7 +251,9 @@ async fn async_main() {
         .copied()
         .unwrap_or(true)
     {
-        sources.register(Arc::new(HttpAudioSourceManager::new(reqwest::Client::new())));
+        sources.register(Arc::new(
+            HttpAudioSourceManager::new(reqwest::Client::new()),
+        ));
     }
 
     let route_planner = cfg

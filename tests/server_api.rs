@@ -1,8 +1,8 @@
-use cantus_plugin_host::PluginHost;
-use cantus_protocol::{Info, Message, Player, Stats};
 use cantus::config::AppConfig;
 use cantus::routes::build_router;
 use cantus::state::AppState;
+use cantus_plugin_host::PluginHost;
+use cantus_protocol::{Info, Message, Player, Stats};
 use cantus_sources::SourceManagerRegistry;
 use futures_util::StreamExt;
 use parking_lot::RwLock;
@@ -163,7 +163,9 @@ async fn loadsearch_returns_no_content_when_empty() {
     });
 
     let res = reqwest::Client::new()
-        .get(format!("http://{addr}/v4/loadsearch?query=ytsearch:hello&types=track,playlist"))
+        .get(format!(
+            "http://{addr}/v4/loadsearch?query=ytsearch:hello&types=track,playlist"
+        ))
         .header("Authorization", "secret-pass")
         .send()
         .await

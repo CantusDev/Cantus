@@ -170,7 +170,11 @@ impl DaveManager {
                     if new_ver == 0 {
                         self.session = None;
                     }
-                    debug!(transition_id, protocol_version = self.protocol_version, "executed DAVE transition");
+                    debug!(
+                        transition_id,
+                        protocol_version = self.protocol_version,
+                        "executed DAVE transition"
+                    );
                 }
                 Ok(false) => {}
                 Err(e) => warn!(transition_id, error = ?e, "DAVE execute_transition failed"),
@@ -252,7 +256,11 @@ impl DaveManager {
             27 => self.handle_proposals(payload),
             29 if payload.len() >= 2 => {
                 let transition_id = u16::from_be_bytes([payload[0], payload[1]]);
-                let ok = match self.session.as_mut().map(|s| s.process_commit(&payload[2..])) {
+                let ok = match self
+                    .session
+                    .as_mut()
+                    .map(|s| s.process_commit(&payload[2..]))
+                {
                     Some(Ok(_)) => true,
                     Some(Err(e)) => {
                         warn!(transition_id, error = ?e, "DAVE process_commit failed");

@@ -17,7 +17,6 @@ pub struct AppConfig {
     pub plugins: HashMap<String, serde_json::Value>,
 }
 
-
 impl AppConfig {
     #[must_use]
     pub fn load_or_default(path: &Path) -> Self {

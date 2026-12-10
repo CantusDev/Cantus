@@ -63,7 +63,14 @@ impl PcmFilter for KaraokeFilter {
 
         for (l, r) in l_slice.iter_mut().zip(r_slice.iter_mut()) {
             let mono = f32::midpoint(*l, *r);
-            let filtered = self.a2.mul_add(-self.y2, self.a1.mul_add(-self.y1, self.b2.mul_add(self.x2, self.b1.mul_add(self.x1, self.b0 * mono))));
+            let filtered = self.a2.mul_add(
+                -self.y2,
+                self.a1.mul_add(
+                    -self.y1,
+                    self.b2
+                        .mul_add(self.x2, self.b1.mul_add(self.x1, self.b0 * mono)),
+                ),
+            );
 
             self.x2 = self.x1;
             self.x1 = mono;

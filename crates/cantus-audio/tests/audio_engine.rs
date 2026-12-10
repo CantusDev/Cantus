@@ -43,7 +43,17 @@ fn make_sine_wav(freq_hz: u32, duration_ms: u32) -> Vec<u8> {
 fn all_ten_filters_process_without_nan_or_panic() {
     let filters = Filters {
         volume: 0.8f32.into(),
-        equalizer: vec![Band { band: 0, gain: 0.25 }, Band { band: 5, gain: -0.15 }].into(),
+        equalizer: vec![
+            Band {
+                band: 0,
+                gain: 0.25,
+            },
+            Band {
+                band: 5,
+                gain: -0.15,
+            },
+        ]
+        .into(),
         karaoke: Some(Karaoke::default()).into(),
         timescale: Some(Timescale {
             speed: 1.1,
@@ -132,6 +142,12 @@ fn audio_player_lifecycle_emits_start_and_end() {
     }
     assert_eq!(opus_packets, 3); // 60ms / 20ms = 3 frames
 
-    assert!(matches!(rx.try_recv().unwrap(), PlayerEvent::TrackStart { .. }));
-    assert!(matches!(rx.try_recv().unwrap(), PlayerEvent::TrackEnd { .. }));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        PlayerEvent::TrackStart { .. }
+    ));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        PlayerEvent::TrackEnd { .. }
+    ));
 }

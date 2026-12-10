@@ -138,9 +138,7 @@ impl SourceManager for BandcampAudioSourceManager {
             let duration_ms = format!("{:.0}", ti.duration.unwrap_or(0.0).max(0.0) * 1000.0)
                 .parse::<i64>()
                 .unwrap_or(0);
-            let page_url = ti
-                .title_link
-                .unwrap_or_else(|| identifier.to_string());
+            let page_url = ti.title_link.unwrap_or_else(|| identifier.to_string());
             tracks.push(Self::build_track(
                 &stream_url,
                 ti.title,
@@ -173,7 +171,10 @@ impl SourceManager for BandcampAudioSourceManager {
         }
     }
 
-    async fn open_stream(&self, track: &DecodedTrackData) -> Result<OpenedAudioStream, SourceError> {
+    async fn open_stream(
+        &self,
+        track: &DecodedTrackData,
+    ) -> Result<OpenedAudioStream, SourceError> {
         let bytes = self
             .client
             .get(&track.identifier)

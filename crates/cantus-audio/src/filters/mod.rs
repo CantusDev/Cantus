@@ -30,7 +30,6 @@ pub struct FilterChain {
     pub raw: Filters,
 }
 
-
 impl FilterChain {
     #[must_use]
     pub fn from_protocol(

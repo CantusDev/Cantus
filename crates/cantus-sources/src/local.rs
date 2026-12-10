@@ -62,7 +62,10 @@ impl SourceManager for LocalAudioSourceManager {
         })))
     }
 
-    async fn open_stream(&self, track: &DecodedTrackData) -> Result<OpenedAudioStream, SourceError> {
+    async fn open_stream(
+        &self,
+        track: &DecodedTrackData,
+    ) -> Result<OpenedAudioStream, SourceError> {
         let path = Path::new(&track.identifier);
         let hint_ext = path
             .extension()

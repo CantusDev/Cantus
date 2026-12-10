@@ -121,8 +121,7 @@ impl AppState {
                 reservable: 0,
             },
             cpu: Cpu {
-                cores: std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZero::get),
+                cores: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
                 system_load: 0.0,
                 lavalink_load: 0.0,
             },

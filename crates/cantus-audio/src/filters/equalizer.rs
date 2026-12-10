@@ -11,21 +11,81 @@ struct Coefficients {
 
 /// 48kHz 15-band IIR equalizer coefficients.
 const COEFFICIENTS_48000: [Coefficients; BAND_COUNT] = [
-    Coefficients { beta: 9.984_755e-1, alpha: 7.622_667e-4, gamma: 1.998_464_8 },
-    Coefficients { beta: 9.975_619e-1, alpha: 1.219_076_7e-3, gamma: 1.997_534_5 },
-    Coefficients { beta: 9.961_626e-1, alpha: 1.918_693_1e-3, gamma: 1.996_094_7 },
-    Coefficients { beta: 9.939_158e-1, alpha: 3.042_107_2e-3, gamma: 1.993_745 },
-    Coefficients { beta: 9.902_831e-1, alpha: 4.858_464e-3, gamma: 1.989_846_6 },
-    Coefficients { beta: 9.848_59e-1, alpha: 7.570_513_5e-3, gamma: 1.983_796_2 },
-    Coefficients { beta: 9.758_851_5e-1, alpha: 1.205_743_7e-2, gamma: 1.973_177_2 },
-    Coefficients { beta: 9.622_852e-1, alpha: 1.885_739_2e-2, gamma: 1.955_616_5 },
-    Coefficients { beta: 9.408_093e-1, alpha: 2.959_533_4e-2, gamma: 1.924_205_4 },
-    Coefficients { beta: 9.070_205_7e-1, alpha: 4.648_970_4e-2, gamma: 1.865_347_6 },
-    Coefficients { beta: 8.586_800_7e-1, alpha: 7.065_998e-2, gamma: 1.760_040_2 },
-    Coefficients { beta: 7.840_961e-1, alpha: 1.079_519_5e-1, gamma: 1.545_072_6 },
-    Coefficients { beta: 6.833_286e-1, alpha: 1.583_357e-1, gamma: 1.142_644_8 },
-    Coefficients { beta: 5.526_752e-1, alpha: 2.236_624e-1, gamma: 4.018_619e-1 },
-    Coefficients { beta: 4.181_189e-1, alpha: 2.909_405_5e-1, gamma: -7.090_594e-1 },
+    Coefficients {
+        beta: 9.984_755e-1,
+        alpha: 7.622_667e-4,
+        gamma: 1.998_464_8,
+    },
+    Coefficients {
+        beta: 9.975_619e-1,
+        alpha: 1.219_076_7e-3,
+        gamma: 1.997_534_5,
+    },
+    Coefficients {
+        beta: 9.961_626e-1,
+        alpha: 1.918_693_1e-3,
+        gamma: 1.996_094_7,
+    },
+    Coefficients {
+        beta: 9.939_158e-1,
+        alpha: 3.042_107_2e-3,
+        gamma: 1.993_745,
+    },
+    Coefficients {
+        beta: 9.902_831e-1,
+        alpha: 4.858_464e-3,
+        gamma: 1.989_846_6,
+    },
+    Coefficients {
+        beta: 9.848_59e-1,
+        alpha: 7.570_513_5e-3,
+        gamma: 1.983_796_2,
+    },
+    Coefficients {
+        beta: 9.758_851_5e-1,
+        alpha: 1.205_743_7e-2,
+        gamma: 1.973_177_2,
+    },
+    Coefficients {
+        beta: 9.622_852e-1,
+        alpha: 1.885_739_2e-2,
+        gamma: 1.955_616_5,
+    },
+    Coefficients {
+        beta: 9.408_093e-1,
+        alpha: 2.959_533_4e-2,
+        gamma: 1.924_205_4,
+    },
+    Coefficients {
+        beta: 9.070_205_7e-1,
+        alpha: 4.648_970_4e-2,
+        gamma: 1.865_347_6,
+    },
+    Coefficients {
+        beta: 8.586_800_7e-1,
+        alpha: 7.065_998e-2,
+        gamma: 1.760_040_2,
+    },
+    Coefficients {
+        beta: 7.840_961e-1,
+        alpha: 1.079_519_5e-1,
+        gamma: 1.545_072_6,
+    },
+    Coefficients {
+        beta: 6.833_286e-1,
+        alpha: 1.583_357e-1,
+        gamma: 1.142_644_8,
+    },
+    Coefficients {
+        beta: 5.526_752e-1,
+        alpha: 2.236_624e-1,
+        gamma: 4.018_619e-1,
+    },
+    Coefficients {
+        beta: 4.181_189e-1,
+        alpha: 2.909_405_5e-1,
+        gamma: -7.090_594e-1,
+    },
 ];
 
 #[derive(Debug, Clone)]
@@ -57,7 +117,13 @@ impl ChannelProcessor {
                 let x = band_index * 6;
                 let y = x + 3;
 
-                let band_result = coeff.beta.mul_add(-self.history[y + self.minus_two], coeff.gamma.mul_add(self.history[y + self.minus_one], coeff.alpha * (s - self.history[x + self.minus_two])));
+                let band_result = coeff.beta.mul_add(
+                    -self.history[y + self.minus_two],
+                    coeff.gamma.mul_add(
+                        self.history[y + self.minus_one],
+                        coeff.alpha * (s - self.history[x + self.minus_two]),
+                    ),
+                );
 
                 self.history[x + self.current] = s;
                 self.history[y + self.current] = band_result;

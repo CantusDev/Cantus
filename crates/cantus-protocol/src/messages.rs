@@ -7,10 +7,7 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "op")]
 pub enum Message {
     #[serde(rename = "ready", rename_all = "camelCase")]
-    Ready {
-        resumed: bool,
-        session_id: String,
-    },
+    Ready { resumed: bool, session_id: String },
     #[serde(rename = "playerUpdate", rename_all = "camelCase")]
     PlayerUpdate {
         state: PlayerState,
@@ -26,10 +23,7 @@ pub enum Message {
 #[serde(tag = "type")]
 pub enum EmittedEvent {
     #[serde(rename = "TrackStartEvent", rename_all = "camelCase")]
-    TrackStart {
-        guild_id: String,
-        track: Track,
-    },
+    TrackStart { guild_id: String, track: Track },
     #[serde(rename = "TrackEndEvent", rename_all = "camelCase")]
     TrackEnd {
         guild_id: String,

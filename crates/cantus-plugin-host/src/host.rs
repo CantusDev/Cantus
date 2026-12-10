@@ -53,7 +53,10 @@ fn detect_compiled_runtime(path: &Path) -> Option<(String, PluginRuntime)> {
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if script_interpreter(path).is_some()
-        || matches!(ext, "toml" | "md" | "txt" | "json" | "yaml" | "yml" | "lock")
+        || matches!(
+            ext,
+            "toml" | "md" | "txt" | "json" | "yaml" | "yml" | "lock"
+        )
     {
         return None;
     }
@@ -219,8 +222,14 @@ impl PluginHost {
                 if let Some((name, runtime)) = detect_compiled_runtime(&path) {
                     let manifest = manifest_from_runtime(name, runtime);
                     info!(plugin = %manifest.name, "auto-detected compiled Cantus plugin");
-                    load_manifest_plugin(&mut host, source_registry, &manifest, dir, plugin_configs)
-                        .await;
+                    load_manifest_plugin(
+                        &mut host,
+                        source_registry,
+                        &manifest,
+                        dir,
+                        plugin_configs,
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -234,7 +243,8 @@ impl PluginHost {
                 continue;
             };
             info!(plugin = %manifest.name, version = %manifest.version, "loading Cantus plugin");
-            load_manifest_plugin(&mut host, source_registry, &manifest, &path, plugin_configs).await;
+            load_manifest_plugin(&mut host, source_registry, &manifest, &path, plugin_configs)
+                .await;
         }
 
         Ok(host)
@@ -382,15 +392,7 @@ async fn load_manifest_plugin(
                 return;
             };
             let cmd = vec![interp.to_string(), entry.clone()];
-            spawn_ipc_plugin(
-                host,
-                source_registry,
-                manifest,
-                &cmd,
-                path,
-                plugin_configs,
-            )
-            .await;
+            spawn_ipc_plugin(host, source_registry, manifest, &cmd, path, plugin_configs).await;
         }
     }
 }
