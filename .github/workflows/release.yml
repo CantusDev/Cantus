@@ -63,6 +63,8 @@ jobs:
       - name: Build release binary
         env:
           RUSTFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-musl' && '-C link-arg=-lm' || '' }}
+          CFLAGS: ${{ matrix.target == 'aarch64-pc-windows-msvc' && '/D__aarch64__' || '' }}
+          CXXFLAGS: ${{ matrix.target == 'aarch64-pc-windows-msvc' && '/D__aarch64__' || '' }}
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Prepare artifact
