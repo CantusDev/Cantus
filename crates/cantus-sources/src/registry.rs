@@ -14,7 +14,7 @@ pub enum SourceError {
     Io(String),
     #[error("No source manager found for '{0}'")]
     UnknownSource(String),
-    #[error("Internal source error: {0}")]
+    #[error("{0}")]
     Internal(String),
 }
 

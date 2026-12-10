@@ -21,7 +21,7 @@ pub enum PluginHostError {
     Toml(#[from] toml::de::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("plugin error: {0}")]
+    #[error("{0}")]
     Plugin(String),
     #[error("DSP error: {0}")]
     Dsp(String),
