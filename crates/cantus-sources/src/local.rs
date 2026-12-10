@@ -72,6 +72,8 @@ impl SourceManager for LocalAudioSourceManager {
         Ok(OpenedAudioStream {
             source: Box::new(file),
             hint_ext,
+            url: Some(path.to_string_lossy().to_string()),
+            headers: Vec::new(),
         })
     }
 }

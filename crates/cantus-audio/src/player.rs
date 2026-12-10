@@ -1,4 +1,4 @@
-use crate::decoder::{AudioDecodeError, OpusFrameEncoder, SymphoniaDecoder};
+use crate::decoder::{AnyDecoder, AudioDecodeError, OpusFrameEncoder, open_decoder};
 use crate::filters::{DspPluginFactory, FilterChain};
 use crate::format::{FRAME_DURATION_MS, FRAME_SAMPLES, PcmBuffer};
 use cantus_protocol::{AudioTrackEndReason, Exception, Filters, PlayerState, Severity, Track};
@@ -33,7 +33,7 @@ pub enum PlayerEvent {
 
 struct ActiveTrack {
     track: Track,
-    decoder: SymphoniaDecoder,
+    decoder: AnyDecoder,
     position_ms: u64,
     end_time_ms: Option<u64>,
     stuck_frames: u64,
@@ -98,10 +98,22 @@ impl AudioPlayer {
         start_position_ms: Option<u64>,
         end_time_ms: Option<u64>,
     ) -> Result<(), AudioDecodeError> {
-        let mut decoder = SymphoniaDecoder::open(source, hint_ext)?;
-        if let Some(pos) = start_position_ms.filter(|&p| p > 0) {
-            decoder.seek(pos)?;
-        }
+        let decoder = open_decoder(source, hint_ext, None, Vec::new(), start_position_ms)?;
+        self.play_decoder(track, decoder, start_position_ms, end_time_ms);
+        Ok(())
+    }
+
+    pub fn play_opened(
+        &mut self,
+        track: Track,
+        source: Box<dyn symphonia::core::io::MediaSource>,
+        hint_ext: Option<&str>,
+        url: Option<String>,
+        headers: Vec<(String, String)>,
+        start_position_ms: Option<u64>,
+        end_time_ms: Option<u64>,
+    ) -> Result<(), AudioDecodeError> {
+        let decoder = open_decoder(source, hint_ext, url, headers, start_position_ms)?;
         self.play_decoder(track, decoder, start_position_ms, end_time_ms);
         Ok(())
     }
@@ -109,7 +121,7 @@ impl AudioPlayer {
     pub fn play_decoder(
         &mut self,
         track: Track,
-        decoder: SymphoniaDecoder,
+        decoder: AnyDecoder,
         start_position_ms: Option<u64>,
         end_time_ms: Option<u64>,
     ) {

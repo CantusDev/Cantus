@@ -59,6 +59,8 @@ pub(crate) async fn fetch_audio_stream(
         return Ok(OpenedAudioStream {
             source: Box::new(Cursor::new(bytes)),
             hint_ext,
+            url: None,
+            headers: Vec::new(),
         });
     }
 
@@ -71,40 +73,37 @@ pub(crate) async fn fetch_audio_stream(
         .get("is_hls")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| url.contains(".m3u8"));
-    if is_hls {
-        let mut headers = Vec::new();
-        if let Some(hdrs) = resp.get("headers").and_then(|v| v.as_object()) {
-            for (k, v) in hdrs {
-                if let Some(val) = v.as_str() {
-                    headers.push((k.clone(), val.to_string()));
-                }
+    let mut headers = Vec::new();
+    if let Some(hdrs) = resp.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in hdrs {
+            if let Some(val) = v.as_str() {
+                headers.push((k.clone(), val.to_string()));
             }
         }
+    } else if url.contains("googlevideo.com") {
+        headers.push(("Origin".to_string(), "https://www.youtube.com".to_string()));
+        headers.push(("Referer".to_string(), "https://www.youtube.com/".to_string()));
+    }
+    if is_hls {
         let hls_hint = match hint_ext.as_deref() {
             Some("ts") | None => Some("aac".to_string()),
-            _ => hint_ext,
+            _ => hint_ext.clone(),
         };
         return Ok(OpenedAudioStream {
             source: Box::new(HlsMediaSource::spawn(
                 http.clone(),
                 url.to_string(),
-                headers,
+                headers.clone(),
             )),
             hint_ext: hls_hint,
+            url: Some(url.to_string()),
+            headers,
         });
     }
 
     let mut req = http.get(url);
-    if let Some(hdrs) = resp.get("headers").and_then(|v| v.as_object()) {
-        for (k, v) in hdrs {
-            if let Some(val) = v.as_str() {
-                req = req.header(k.as_str(), val);
-            }
-        }
-    } else if url.contains("googlevideo.com") {
-        req = req
-            .header("Origin", "https://www.youtube.com")
-            .header("Referer", "https://www.youtube.com/");
+    for (k, val) in &headers {
+        req = req.header(k.as_str(), val.as_str());
     }
     let mut http_resp = req
         .send()
@@ -144,6 +143,8 @@ pub(crate) async fn fetch_audio_stream(
     Ok(OpenedAudioStream {
         source: Box::new(Cursor::new(bytes.to_vec())),
         hint_ext,
+        url: Some(url.to_string()),
+        headers,
     })
 }
 

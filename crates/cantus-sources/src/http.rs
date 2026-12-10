@@ -216,6 +216,8 @@ impl SourceManager for HttpAudioSourceManager {
         Ok(OpenedAudioStream {
             source: Box::new(Cursor::new(bytes.to_vec())),
             hint_ext,
+            url: Some(url.to_string()),
+            headers: Vec::new(),
         })
     }
 }

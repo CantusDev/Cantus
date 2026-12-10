@@ -21,6 +21,8 @@ pub enum SourceError {
 pub struct OpenedAudioStream {
     pub source: Box<dyn MediaSource>,
     pub hint_ext: Option<String>,
+    pub url: Option<String>,
+    pub headers: Vec<(String, String)>,
 }
 
 #[async_trait]

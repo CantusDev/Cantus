@@ -236,11 +236,13 @@ async fn start_proto_track(
     let title_err = title.clone();
     let track_for_play = proto_track.clone();
     let decode_res = tokio::task::spawn_blocking(move || {
-        let mut audio_decoder =
-            cantus_audio::SymphoniaDecoder::open(opened.source, opened.hint_ext.as_deref())?;
-        if let Some(pos) = start_pos.filter(|&p| p > 0) {
-            audio_decoder.seek(pos)?;
-        }
+        let audio_decoder = cantus_audio::open_decoder(
+            opened.source,
+            opened.hint_ext.as_deref(),
+            opened.url.clone(),
+            opened.headers.clone(),
+            start_pos,
+        )?;
         player_clone
             .lock()
             .play_decoder(track_for_play, audio_decoder, start_pos, end_ms);

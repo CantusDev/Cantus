@@ -257,6 +257,8 @@ impl SoundCloudAudioSourceManager {
         Ok(OpenedAudioStream {
             source: Box::new(Cursor::new(buf)),
             hint_ext: Some("mp4".into()),
+            url: None,
+            headers: Vec::new(),
         })
     }
 }
@@ -401,6 +403,8 @@ impl SourceManager for SoundCloudAudioSourceManager {
         Ok(OpenedAudioStream {
             source: Box::new(Cursor::new(bytes.to_vec())),
             hint_ext: Some("mp3".into()),
+            url: Some(stream_info.url.clone()),
+            headers: Vec::new(),
         })
     }
 }

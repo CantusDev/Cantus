@@ -187,6 +187,8 @@ impl SourceManager for BandcampAudioSourceManager {
         Ok(OpenedAudioStream {
             source: Box::new(Cursor::new(bytes.to_vec())),
             hint_ext: Some("mp3".into()),
+            url: Some(track.identifier.clone()),
+            headers: Vec::new(),
         })
     }
 }

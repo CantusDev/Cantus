@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::info;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 fn build_sources(cfg: &config::AppConfig, http_client: &reqwest::Client) -> SourceManagerRegistry {
     let mut sources = SourceManagerRegistry::new();
@@ -183,16 +185,18 @@ fn main() {
 }
 
 async fn async_main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                "info,symphonia_format_isomp4=warn,symphonia_core=warn".into()
-            }),
-        )
-        .init();
-
     let _ = std::fs::create_dir_all("plugins");
     let _ = std::fs::create_dir_all("logs");
+
+    let file_appender = tracing_appender::rolling::daily("logs", "cantus.log");
+    let (file_writer, _log_guard) = tracing_appender::non_blocking(file_appender);
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "info,symphonia_format_isomp4=warn,symphonia_core=warn".into());
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(file_writer))
+        .init();
 
     let cfg = config::AppConfig::load_or_default(Path::new("cantus.toml"));
     if !cfg.plugins.is_empty() {
