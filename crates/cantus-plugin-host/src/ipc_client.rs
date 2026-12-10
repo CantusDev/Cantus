@@ -65,7 +65,7 @@ impl IpcPluginHandle {
             .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
 
         let mut child = cmd.spawn()?;
         let stdin = child
@@ -76,6 +76,17 @@ impl IpcPluginHandle {
             .stdout
             .take()
             .ok_or_else(|| PluginHostError::Plugin("missing child stdout".into()))?;
+        if let Some(stderr) = child.stderr.take() {
+            let plugin = name.to_string();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if !line.is_empty() {
+                        tracing::info!(target: "cantus::plugin", plugin = %plugin, "{line}");
+                    }
+                }
+            });
+        }
 
         let mut io = (stdin, BufReader::new(stdout));
         let handshake_req = json!({

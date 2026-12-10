@@ -52,7 +52,10 @@ async fn handle_ws(
             && let Some(existing) = sessions.get(id)
             && existing.lock().resuming
         {
-            existing.lock().ws_tx = Some(tx.clone());
+            let mut g = existing.lock();
+            g.ws_tx = Some(tx.clone());
+            g.disconnected_at = None;
+            drop(g);
             (id.to_string(), true)
         } else {
             let new_id = Uuid::new_v4().to_string();
@@ -62,6 +65,7 @@ async fn handle_ws(
                     user_id,
                     resuming: false,
                     timeout_secs: 60,
+                    disconnected_at: None,
                     players: HashMap::new(),
                     ws_tx: Some(tx.clone()),
                     pending_events: Mutex::new(Vec::new()),
@@ -115,16 +119,27 @@ async fn handle_ws(
     writer.abort();
     let should_remove = {
         let sessions = state.sessions.read();
-        sessions
-            .get(&session_id)
-            .is_some_and(|s| {
-                let mut g = s.lock();
-                g.ws_tx = None;
-                !g.resuming
-            })
+        sessions.get(&session_id).is_some_and(|s| {
+            let mut g = s.lock();
+            g.ws_tx = None;
+            if g.resuming {
+                g.disconnected_at = Some(std::time::Instant::now());
+                false
+            } else {
+                true
+            }
+        })
     };
     if should_remove {
-        state.sessions.write().remove(&session_id);
+        if let Some(sess) = state.sessions.write().remove(&session_id) {
+            let players = std::mem::take(&mut sess.lock().players);
+            for (_, gp) in players {
+                gp.audio.lock().stop();
+                if let Some(vc) = gp.voice_conn {
+                    vc.disconnect();
+                }
+            }
+        }
     }
     info!(session_id = %session_id, "WebSocket client disconnected");
 }

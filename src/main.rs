@@ -49,6 +49,61 @@ fn spawn_background_tasks(
     mut player_events_rx: mpsc::UnboundedReceiver<PlayerEvent>,
     mut voice_events_rx: mpsc::UnboundedReceiver<VoiceEvent>,
 ) {
+    let cleanup_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let mut to_remove = Vec::new();
+            {
+                let sessions = cleanup_state.sessions.read();
+                for (id, sess) in sessions.iter() {
+                    let g = sess.lock();
+                    if g.ws_tx.is_some() {
+                        continue;
+                    }
+                    let timeout = if g.resuming { g.timeout_secs } else { 0 };
+                    let expired = g
+                        .disconnected_at
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(timeout));
+                    if expired {
+                        to_remove.push((id.clone(), Arc::clone(sess)));
+                    }
+                }
+            }
+            for (id, sess) in to_remove {
+                let players = {
+                    let mut sessions = cleanup_state.sessions.write();
+                    let Some(cur) = sessions.get(&id) else { continue; };
+                    if !Arc::ptr_eq(cur, &sess) {
+                        continue;
+                    }
+                    let mut g = cur.lock();
+                    if g.ws_tx.is_some() {
+                        continue;
+                    }
+                    let timeout = if g.resuming { g.timeout_secs } else { 0 };
+                    let expired = g
+                        .disconnected_at
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(timeout));
+                    if !expired {
+                        continue;
+                    }
+                    let players = std::mem::take(&mut g.players);
+                    drop(g);
+                    sessions.remove(&id);
+                    players
+                };
+                for (_, gp) in players {
+                    gp.audio.lock().stop();
+                    if let Some(vc) = gp.voice_conn {
+                        vc.disconnect();
+                    }
+                }
+            }
+        }
+    });
+
     let ev_state = Arc::clone(&state);
     tokio::spawn(async move {
         loop {

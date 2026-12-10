@@ -21,6 +21,8 @@ struct ScTranscoding {
     drm: bool,
     #[serde(default)]
     encryption_type: Option<String>,
+    #[serde(default)]
+    snipped: bool,
     format: ScFormat,
 }
 
@@ -347,10 +349,15 @@ impl SourceManager for SoundCloudAudioSourceManager {
             .map(|m| m.transcodings)
             .unwrap_or_default();
 
-        // Prefer non-DRM fMP4 HLS, fallback to progressive MP3
-        let hls_fmp4 = transcodings.iter().find(|t| {
+        // Prefer full non-DRM tracks; avoid preview/snipped transcodings.
+        let full = |t: &ScTranscoding| {
             !t.drm
+                && !t.snipped
                 && t.encryption_type.as_deref().is_none_or(str::is_empty)
+        };
+
+        let hls_fmp4 = transcodings.iter().find(|t| {
+            full(t)
                 && t.format.protocol == "hls"
                 && t.format.mime_type.to_ascii_lowercase().contains("audio/mp4")
         });
@@ -360,8 +367,13 @@ impl SourceManager for SoundCloudAudioSourceManager {
         }
 
         let transcoding = transcodings
-            .into_iter()
-            .find(|t| !t.drm && t.format.protocol == "progressive")
+            .iter()
+            .find(|t| full(t) && t.format.protocol == "progressive")
+            .or_else(|| {
+                transcodings
+                    .iter()
+                    .find(|t| !t.drm && !t.snipped && t.format.protocol == "progressive")
+            })
             .ok_or_else(|| SourceError::Internal("no playable SoundCloud stream".into()))?;
 
         let transcoding_url = url::Url::parse_with_params(&transcoding.url, &[("client_id", &cid)])

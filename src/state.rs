@@ -42,6 +42,7 @@ pub struct ClientSession {
     pub user_id: String,
     pub resuming: bool,
     pub timeout_secs: u64,
+    pub disconnected_at: Option<Instant>,
     pub players: HashMap<String, GuildPlayer>,
     pub ws_tx: Option<mpsc::UnboundedSender<Message>>,
     pub pending_events: Mutex<Vec<Message>>,
