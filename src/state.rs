@@ -128,11 +128,14 @@ impl AppState {
         }
     }
 
-    pub fn broadcast_event(&self, event: EmittedEvent) {
+    pub fn broadcast_player_event(&self, guild_id: &str, event: EmittedEvent) {
         let msg = Message::Event(Box::new(event));
         let sessions = self.sessions.read();
         for sess in sessions.values() {
-            sess.lock().send_ws(msg.clone());
+            let guard = sess.lock();
+            if guard.players.contains_key(guild_id) {
+                guard.send_ws(msg.clone());
+            }
         }
         drop(sessions);
         let host = Arc::clone(&self.plugin_host);

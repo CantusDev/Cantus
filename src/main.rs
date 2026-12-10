@@ -132,13 +132,13 @@ fn spawn_background_tasks(
         loop {
             tokio::select! {
                 Some(ev) = player_events_rx.recv() => {
-                    let emitted = match ev {
-                        PlayerEvent::TrackStart { guild_id, track } => EmittedEvent::TrackStart { guild_id, track },
-                        PlayerEvent::TrackEnd { guild_id, track, reason } => EmittedEvent::TrackEnd { guild_id, track, reason },
-                        PlayerEvent::TrackException { guild_id, track, exception } => EmittedEvent::TrackException { guild_id, track, exception },
-                        PlayerEvent::TrackStuck { guild_id, track, threshold_ms } => EmittedEvent::TrackStuck { guild_id, track, threshold_ms },
+                    let (guild_id, emitted) = match ev {
+                        PlayerEvent::TrackStart { guild_id, track } => (guild_id.clone(), EmittedEvent::TrackStart { guild_id, track }),
+                        PlayerEvent::TrackEnd { guild_id, track, reason } => (guild_id.clone(), EmittedEvent::TrackEnd { guild_id, track, reason }),
+                        PlayerEvent::TrackException { guild_id, track, exception } => (guild_id.clone(), EmittedEvent::TrackException { guild_id, track, exception }),
+                        PlayerEvent::TrackStuck { guild_id, track, threshold_ms } => (guild_id.clone(), EmittedEvent::TrackStuck { guild_id, track, threshold_ms }),
                     };
-                    ev_state.broadcast_event(emitted);
+                    ev_state.broadcast_player_event(&guild_id, emitted);
                 }
                 Some(vev) = voice_events_rx.recv() => {
                     let VoiceEvent::WebSocketClosed { guild_id, code, reason, by_remote } = vev;
@@ -153,7 +153,7 @@ fn spawn_background_tasks(
                             }
                         }
                     }
-                    ev_state.broadcast_event(EmittedEvent::WebSocketClosed { guild_id, code, reason, by_remote });
+                    ev_state.broadcast_player_event(&guild_id, EmittedEvent::WebSocketClosed { guild_id: guild_id.clone(), code, reason, by_remote });
                 }
                 else => break,
             }
