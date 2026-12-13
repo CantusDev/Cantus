@@ -301,8 +301,7 @@ impl SourceManager for NicoAudioSourceManager {
         let playback = self.playback(&track.identifier).await?;
         let headers = playback
             .cookie
-            .map(|cookie| vec![("Cookie".to_string(), cookie)])
-            .unwrap_or_default();
+            .map_or_default(|cookie| vec![("Cookie".to_string(), cookie)]);
         let hint = hls::probe_hint(&self.client, &playback.url, &headers).await?;
         let source = if hint.as_deref() == Some("aac") {
             HlsMediaSource::spawn_seekable(

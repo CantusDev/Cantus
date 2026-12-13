@@ -14,6 +14,7 @@ use tracing::{debug, warn};
 const STATS_INTERVAL: u64 = 500;
 const STARVATION_FRAMES: u64 = 250;
 const DAVE_WAIT_WARN_FRAMES: u64 = 500;
+const SILENCE_HOLD_FRAMES: u8 = 5;
 
 pub struct RtpPacerParams {
     pub ssrc: u32,
@@ -37,6 +38,7 @@ struct PacerState {
     sent_silence: u64,
     dropped_dave: u64,
     starved: u64,
+    send_errors: u64,
 }
 
 impl PacerState {
@@ -52,6 +54,7 @@ impl PacerState {
             sent_silence: 0,
             dropped_dave: 0,
             starved: 0,
+            send_errors: 0,
         }
     }
 }
@@ -87,7 +90,7 @@ fn frame_payload(params: &RtpPacerParams, state: &mut PacerState, pkt: &[u8]) ->
     if !state.speaking {
         update_speaking(params, state, true);
     }
-    state.silence_left = 5;
+    state.silence_left = SILENCE_HOLD_FRAMES;
     Some(e2ee)
 }
 
@@ -96,7 +99,10 @@ fn silence_payload(
     state: &mut PacerState,
     playing: bool,
 ) -> Option<Vec<u8>> {
-    if state.silence_left > 0 {
+    if !playing {
+        if state.silence_left == 0 {
+            return None;
+        }
         state.silence_left -= 1;
         if state.silence_left == 0 && state.speaking {
             update_speaking(params, state, false);
@@ -104,17 +110,20 @@ fn silence_payload(
         state.sent_silence = state.sent_silence.saturating_add(1);
         return Some(SILENCE_OPUS_FRAME.to_vec());
     }
-    if playing {
-        state.starved = state.starved.saturating_add(1);
-        if state.starved == STARVATION_FRAMES {
-            warn!(
-                ssrc = params.ssrc,
-                frames = state.starved,
-                "voice pacer has no decoded audio while a track is playing"
-            );
-        }
+    if !state.speaking {
+        update_speaking(params, state, true);
     }
-    None
+    state.silence_left = SILENCE_HOLD_FRAMES;
+    state.starved = state.starved.saturating_add(1);
+    if state.starved.is_multiple_of(STARVATION_FRAMES) {
+        warn!(
+            ssrc = params.ssrc,
+            frames = state.starved,
+            "voice pacer has no decoded audio while a track is playing"
+        );
+    }
+    state.sent_silence = state.sent_silence.saturating_add(1);
+    Some(SILENCE_OPUS_FRAME.to_vec())
 }
 
 async fn send_payload(params: &RtpPacerParams, state: &mut PacerState, opus: &[u8]) {
@@ -125,7 +134,12 @@ async fn send_payload(params: &RtpPacerParams, state: &mut PacerState, opus: &[u
     else {
         return;
     };
-    let _ = params.socket.send(&rtp).await;
+    if let Err(error) = params.socket.send(&rtp).await {
+        state.send_errors = state.send_errors.saturating_add(1);
+        if state.send_errors == 1 {
+            warn!(ssrc = params.ssrc, %error, "voice RTP send failed");
+        }
+    }
     state.seq = state.seq.wrapping_add(1);
     state.timestamp = state
         .timestamp
@@ -139,6 +153,8 @@ async fn send_payload(params: &RtpPacerParams, state: &mut PacerState, opus: &[u
             real = state.sent_real,
             silence = state.sent_silence,
             dropped_dave = state.dropped_dave,
+            starved = state.starved,
+            send_errors = state.send_errors,
             "voice RTP pacing stats"
         );
     }
@@ -153,6 +169,9 @@ pub async fn run_rtp_pacer(mut params: RtpPacerParams) {
         tokio::select! {
             _ = params.shutdown_rx.changed() => {
                 if *params.shutdown_rx.borrow() {
+                    if state.speaking {
+                        update_speaking(&params, &mut state, false);
+                    }
                     break;
                 }
             }
@@ -162,7 +181,8 @@ pub async fn run_rtp_pacer(mut params: RtpPacerParams) {
                     (guard.provide_opus_frame(), guard.is_playing())
                 };
                 let payload = match maybe_opus {
-                    Some(pkt) => frame_payload(&params, &mut state, &pkt),
+                    Some(pkt) => frame_payload(&params, &mut state, &pkt)
+                        .or_else(|| silence_payload(&params, &mut state, playing)),
                     None => silence_payload(&params, &mut state, playing),
                 };
                 if let Some(opus) = payload {

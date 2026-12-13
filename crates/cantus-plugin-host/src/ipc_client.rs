@@ -182,7 +182,7 @@ impl StreamPolicy {
         let read = |key: &str| {
             host.and_then(|value| value.get(key))
                 .and_then(Value::as_array)
-                .map(|items| {
+                .map_or_default(|items| {
                     items
                         .iter()
                         .filter_map(Value::as_str)
@@ -190,7 +190,6 @@ impl StreamPolicy {
                         .filter(|item| !item.is_empty())
                         .collect::<Vec<_>>()
                 })
-                .unwrap_or_default()
         };
         let allow_hosts = read("allowStreamHosts");
         Self {
@@ -1712,7 +1711,7 @@ mod tests {
         let LoadResult::Search(tracks) = res else {
             panic!("expected search");
         };
-        assert!(!tracks[0].encoded.is_empty());
+        assert_ne!(tracks[0].encoded, "");
         let decoded = DecodedTrackData::decode_base64(&tracks[0].encoded).unwrap();
         assert_eq!(decoded.identifier, "WSDBj5M1bL4");
         assert_eq!(decoded.source_name, "youtube");
@@ -1733,7 +1732,7 @@ mod tests {
         let (read, truncated) = read_line_capped(&mut reader, &mut buf, 64).await.unwrap();
         assert_eq!(read, 1);
         assert!(!truncated);
-        assert!(buf.is_empty());
+        assert_eq!(buf, [] as [u8; 0]);
 
         let (read, truncated) = read_line_capped(&mut reader, &mut buf, 64).await.unwrap();
         assert_eq!(read, 12);

@@ -46,6 +46,7 @@ async fn respond(
     data: Arc<Vec<u8>>,
     honor_range: bool,
     requests: Arc<AtomicUsize>,
+    chunk_delay_ms: u64,
 ) {
     requests.fetch_add(1, Ordering::Relaxed);
     let mut request = Vec::new();
@@ -80,11 +81,26 @@ async fn respond(
         body.len()
     );
     let _ = stream.write_all(header.as_bytes()).await;
-    let _ = stream.write_all(body).await;
+    for chunk in body.chunks(8192) {
+        if stream.write_all(chunk).await.is_err() {
+            return;
+        }
+        if chunk_delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(chunk_delay_ms)).await;
+        }
+    }
     let _ = stream.shutdown().await;
 }
 
 async fn start_server(data: Vec<u8>, honor_range: bool) -> (String, Arc<AtomicUsize>) {
+    start_server_with_delay(data, honor_range, 0).await
+}
+
+async fn start_server_with_delay(
+    data: Vec<u8>,
+    honor_range: bool,
+    chunk_delay_ms: u64,
+) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let data = Arc::new(data);
@@ -97,7 +113,7 @@ async fn start_server(data: Vec<u8>, honor_range: bool) -> (String, Arc<AtomicUs
             };
             let data = Arc::clone(&data);
             let requests = Arc::clone(&counter);
-            tokio::spawn(respond(stream, data, honor_range, requests));
+            tokio::spawn(respond(stream, data, honor_range, requests, chunk_delay_ms));
         }
     });
     (format!("http://{addr}/audio.wav"), requests)
@@ -153,7 +169,7 @@ async fn range_source_decodes_audio_through_symphonia() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn range_source_serves_nearby_seeks_without_reconnecting() {
-    let wav = make_wav(4000);
+    let wav = make_wav(20_000);
     let (url, requests) = start_server(wav.clone(), true).await;
     let mut source = HttpRangeSource::open(reqwest::Client::new(), url, Vec::new())
         .await
@@ -173,13 +189,36 @@ async fn range_source_serves_nearby_seeks_without_reconnecting() {
         "backward seek inside the window must not reconnect"
     );
 
-    source.seek(SeekFrom::Start(600_000)).unwrap();
+    source.seek(SeekFrom::Start(3_500_000)).unwrap();
     let mut far = [0u8; 32];
     source.read_exact(&mut far).unwrap();
-    assert_eq!(&far[..], &wav[600_000..600_032]);
+    assert_eq!(&far[..], &wav[3_500_000..3_500_032]);
     assert_eq!(
         requests.load(Ordering::Relaxed),
         2,
-        "seek outside the window must open one new range request"
+        "seek beyond the skip bound must open one new range request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_seek_reuses_the_open_stream() {
+    let wav = make_wav(8000);
+    let (url, requests) = start_server_with_delay(wav.clone(), true, 1).await;
+    let mut source = HttpRangeSource::open(reqwest::Client::new(), url, Vec::new())
+        .await
+        .unwrap();
+
+    let mut head = vec![0u8; 65_536];
+    source.read_exact(&mut head).unwrap();
+    assert_eq!(head, wav[..65_536]);
+
+    source.seek(SeekFrom::Start(1_200_000)).unwrap();
+    let mut far = [0u8; 4096];
+    source.read_exact(&mut far).unwrap();
+    assert_eq!(&far[..], &wav[1_200_000..1_204_096]);
+    assert_eq!(
+        requests.load(Ordering::Relaxed),
+        1,
+        "forward seek within the skip bound must reuse the stream"
     );
 }

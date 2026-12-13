@@ -292,8 +292,28 @@ impl AppState {
     }
 
     pub fn send_player_event(&self, session_id: &str, event: EmittedEvent) {
+        let name = match &event {
+            EmittedEvent::TrackStart { .. } => "TrackStartEvent",
+            EmittedEvent::TrackEnd { .. } => "TrackEndEvent",
+            EmittedEvent::TrackException { .. } => "TrackExceptionEvent",
+            EmittedEvent::TrackStuck { .. } => "TrackStuckEvent",
+            EmittedEvent::WebSocketClosed { .. } => "WebSocketClosedEvent",
+            EmittedEvent::LyricsFound { .. } => "LyricsFoundEvent",
+            EmittedEvent::LyricsNotFound { .. } => "LyricsNotFoundEvent",
+            EmittedEvent::LyricsLine { .. } => "LyricsLineEvent",
+        };
         let msg = Message::Event(Box::new(event));
         let session = self.sessions.read().get(session_id).cloned();
+        let attached = session
+            .as_ref()
+            .is_some_and(|sess| sess.lock().ws_tx.is_some());
+        tracing::debug!(
+            session_id = %session_id,
+            event = name,
+            session_found = session.is_some(),
+            attached,
+            "player event dispatched"
+        );
         if let Some(sess) = session {
             sess.lock().send_ws(msg.clone());
         }

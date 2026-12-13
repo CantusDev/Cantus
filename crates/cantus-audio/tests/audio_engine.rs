@@ -100,7 +100,7 @@ fn wav_decode_and_opus_encode_pipeline() {
     while decoder.read_frame(&mut pcm).unwrap() {
         assert_eq!(pcm.len(), FRAME_SAMPLES);
         let opus = encoder.encode_pcm(&pcm).unwrap();
-        assert!(!opus.is_empty());
+        assert_ne!(opus, [0u8; 0]);
         frames += 1;
     }
     assert_eq!(frames, 5); // 100ms / 20ms = 5 frames
@@ -145,7 +145,7 @@ fn audio_player_lifecycle_emits_start_and_end() {
 
     let mut opus_packets = 0;
     while let Some(pkt) = player.provide_opus_frame() {
-        assert!(!pkt.is_empty());
+        assert_ne!(pkt, [0u8; 0]);
         opus_packets += 1;
     }
     assert_eq!(opus_packets, 3); // 60ms / 20ms = 3 frames

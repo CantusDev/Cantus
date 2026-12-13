@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use symphonia::core::io::MediaSource;
 use tokio::sync::mpsc;
 
-const DECODE_AHEAD_FRAMES: usize = 50;
+const DECODE_AHEAD_FRAMES: usize = 250;
 const FIRST_FRAME_WAIT_MS: u64 = 5;
 const SEEK_ACK_WAIT_MS: u64 = 200;
 

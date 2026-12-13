@@ -10,9 +10,10 @@ use symphonia::core::io::MediaSource;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-const CHUNK_QUEUE: usize = 8;
-const WINDOW_CAP: usize = 1024 * 1024;
-const BACK_KEEP: usize = 256 * 1024;
+const CHUNK_QUEUE: usize = 48;
+const WINDOW_CAP: usize = 2 * 1024 * 1024;
+const BACK_KEEP: usize = 1024 * 1024;
+const FORWARD_SKIP_MAX: u64 = 2 * 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,6 +60,7 @@ impl HttpRangeSource {
         for (key, value) in &headers {
             request = request.header(key.as_str(), value.as_str());
         }
+        let started = std::time::Instant::now();
         let response = request
             .send()
             .await
@@ -75,6 +77,11 @@ impl HttpRangeSource {
             return Err(SourceError::Http(format!("HTTP {status} ({preview})")));
         }
         let total = total_bytes(&response);
+        tracing::debug!(
+            elapsed = ?started.elapsed(),
+            total = ?total,
+            "HTTP range source opened"
+        );
         let (tx, rx) = sync_channel(CHUNK_QUEUE);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let runtime = Handle::current();
@@ -116,13 +123,11 @@ impl HttpRangeSource {
 
     fn restart(&self, state: &mut RangeState, start: u64) {
         state.restarts = state.restarts.saturating_add(1);
-        if state.restarts.is_multiple_of(50) {
-            tracing::debug!(
-                restarts = state.restarts,
-                position = start,
-                "HTTP range source reconnected"
-            );
-        }
+        tracing::debug!(
+            restarts = state.restarts,
+            position = start,
+            "HTTP range source reconnected"
+        );
         if let Some(cancel) = state.cancel.take() {
             let _ = cancel.send(true);
         }
@@ -254,8 +259,27 @@ fn seek_locked(
         state.pos = usize::try_from(position.saturating_sub(state.base)).unwrap_or(0);
         return Ok(position);
     }
+    if position > window_end && !state.eof && position.saturating_sub(current) <= FORWARD_SKIP_MAX {
+        skip_forward(state, position)?;
+        return Ok(position);
+    }
     source.restart(state, position);
     Ok(position)
+}
+
+fn skip_forward(state: &mut RangeState, target: u64) -> io::Result<()> {
+    let mut scratch = [0u8; 16 * 1024];
+    state.pos = state.buf.len();
+    while HttpRangeSource::absolute_position(state) < target {
+        let remaining = target - HttpRangeSource::absolute_position(state);
+        let want = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(scratch.len());
+        if fill_buffer(state, &mut scratch[..want])? == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl MediaSource for HttpRangeSource {

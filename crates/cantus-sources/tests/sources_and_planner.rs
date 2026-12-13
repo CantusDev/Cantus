@@ -142,7 +142,10 @@ fn failed_addresses_can_be_freed_individually_and_in_bulk() {
     match planner.status().unwrap() {
         RoutePlannerStatus::RotatingIpRoutePlanner {
             failing_addresses, ..
-        } => assert!(failing_addresses.is_empty()),
+        } => assert_eq!(
+            failing_addresses,
+            [] as [cantus_protocol::FailingAddress; 0]
+        ),
         other => panic!("unexpected status variant: {other:?}"),
     }
 }

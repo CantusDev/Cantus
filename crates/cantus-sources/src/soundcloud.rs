@@ -333,7 +333,7 @@ impl SourceManager for SoundCloudAudioSourceManager {
             .await
             .map_err(|e| SourceError::Http(e.to_string()))?;
 
-        let transcodings = sc_track.media.map(|m| m.transcodings).unwrap_or_default();
+        let transcodings = sc_track.media.map_or_default(|m| m.transcodings);
 
         // Prefer full non-DRM tracks; avoid preview/snipped transcodings.
         let full = |t: &ScTranscoding| {

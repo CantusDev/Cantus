@@ -133,8 +133,10 @@ endpoint = "/metrics"
 # providers = ["ytmsearch:%QUERY%", "ytsearch:%QUERY%", "scsearch:%QUERY%"]
 
 # `cantus-yt`: client order matters, the first client that resolves wins.
+# Audio-only clients come first: their streams need no video demuxing and no
+# re-encoding. `TV` serves a muxed video+audio file, so it belongs last.
 # [plugins.cantus-yt]
-# clients = ["MUSIC", "ANDROID_VR", "TVHTML5_SIMPLY"]
+# clients = ["MUSIC", "ANDROID_VR", "VISIONOS", "IOS", "WEB", "TV"]
 # allowSearch = true
 # allowDirectVideoIds = true
 # allowDirectPlaylistIds = true

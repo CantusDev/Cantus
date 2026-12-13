@@ -107,32 +107,28 @@ fn resume_messages(state: &AppState, session_id: &str) -> Vec<Message> {
         let sessions = state.sessions.read();
         sessions
             .get(session_id)
-            .map(|s| std::mem::take(&mut *s.lock().pending_events.lock()))
-            .unwrap_or_default()
+            .map_or_default(|s| std::mem::take(&mut *s.lock().pending_events.lock()))
     };
     let now = now_ms();
     let updates: Vec<Message> = {
         let sessions = state.sessions.read();
-        sessions
-            .get(session_id)
-            .map(|sess| {
-                let guard = sess.lock();
-                guard
-                    .players
-                    .values()
-                    .map(|gp| {
-                        let (connected, ping) = gp
-                            .voice_conn
-                            .as_ref()
-                            .map_or((false, -1), |c| (c.is_connected(), c.ping_ms()));
-                        Message::PlayerUpdate {
-                            state: gp.audio.lock().state(connected, ping, now),
-                            guild_id: gp.guild_id.clone(),
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        sessions.get(session_id).map_or_default(|sess| {
+            let guard = sess.lock();
+            guard
+                .players
+                .values()
+                .map(|gp| {
+                    let (connected, ping) = gp
+                        .voice_conn
+                        .as_ref()
+                        .map_or((false, -1), |c| (c.is_connected(), c.ping_ms()));
+                    Message::PlayerUpdate {
+                        state: gp.audio.lock().state(connected, ping, now),
+                        guild_id: gp.guild_id.clone(),
+                    }
+                })
+                .collect()
+        })
     };
     pending.into_iter().chain(updates).collect()
 }
