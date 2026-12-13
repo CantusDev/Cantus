@@ -1,3 +1,5 @@
+use crate::http_range::HttpRangeSource;
+use crate::live_hls::HlsMediaSource;
 use crate::registry::{OpenedAudioStream, SourceError, SourceManager};
 use async_trait::async_trait;
 use cantus_protocol::{
@@ -7,11 +9,12 @@ use cantus_protocol::{
 use parking_lot::Mutex;
 use reqwest::Client;
 use serde::Deserialize;
-use std::io::Cursor;
 
 pub struct SoundCloudAudioSourceManager {
     client: Client,
     client_id: Mutex<Option<String>>,
+    search_enabled: bool,
+    filter_out_preview: bool,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +55,8 @@ struct ScTrack {
     artwork_url: Option<String>,
     user: ScUser,
     media: Option<ScMedia>,
+    #[serde(default)]
+    monetization_model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -66,11 +71,21 @@ struct ScStreamUrl {
 
 impl SoundCloudAudioSourceManager {
     #[must_use]
-    pub const fn new(client: Client) -> Self {
+    pub const fn new(client: Client, search_enabled: bool, filter_out_preview: bool) -> Self {
         Self {
             client,
             client_id: Mutex::new(None),
+            search_enabled,
+            filter_out_preview,
         }
+    }
+
+    fn is_preview(track: &ScTrack) -> bool {
+        track.monetization_model.as_deref() == Some("SUB_HIGH_TIER")
+    }
+
+    fn keep_track(&self, track: &ScTrack) -> bool {
+        !self.filter_out_preview || !Self::is_preview(track)
     }
 
     async fn get_client_id(&self) -> Result<String, SourceError> {
@@ -184,7 +199,9 @@ impl SoundCloudAudioSourceManager {
 
         let mut tracks = Vec::with_capacity(resp.collection.len());
         for item in &resp.collection {
-            tracks.push(Self::to_protocol_track(item)?);
+            if self.keep_track(item) {
+                tracks.push(Self::to_protocol_track(item)?);
+            }
         }
         Ok(Some(if tracks.is_empty() {
             LoadResult::empty()
@@ -211,59 +228,14 @@ impl SoundCloudAudioSourceManager {
             .await
             .map_err(|e| SourceError::Http(e.to_string()))?;
 
-        let m3u8 = self
-            .client
-            .get(&stream_info.url)
-            .send()
-            .await
-            .map_err(|e| SourceError::Http(e.to_string()))?
-            .text()
-            .await
-            .map_err(|e| SourceError::Http(e.to_string()))?;
-
-        let mut init_url: Option<String> = None;
-        let mut segments: Vec<String> = Vec::new();
-        for line in m3u8.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("#EXT-X-MAP:URI=\"")
-                && let Some(end) = rest.find('"')
-            {
-                init_url = Some(rest[..end].to_string());
-            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                segments.push(trimmed.to_string());
-            }
-        }
-
-        let mut buf = Vec::new();
-        if let Some(init) = init_url {
-            let init_bytes = self
-                .client
-                .get(&init)
-                .send()
-                .await
-                .map_err(|e| SourceError::Http(e.to_string()))?
-                .bytes()
-                .await
-                .map_err(|e| SourceError::Http(e.to_string()))?;
-            buf.extend_from_slice(&init_bytes);
-        }
-        for seg in segments {
-            let seg_bytes = self
-                .client
-                .get(&seg)
-                .send()
-                .await
-                .map_err(|e| SourceError::Http(e.to_string()))?
-                .bytes()
-                .await
-                .map_err(|e| SourceError::Http(e.to_string()))?;
-            buf.extend_from_slice(&seg_bytes);
-        }
-
         Ok(OpenedAudioStream {
-            source: Box::new(Cursor::new(buf)),
+            source: Box::new(HlsMediaSource::spawn(
+                self.client.clone(),
+                stream_info.url.clone(),
+                Vec::new(),
+            )),
             hint_ext: Some("mp4".into()),
-            url: None,
+            url: Some(stream_info.url),
             headers: Vec::new(),
         })
     }
@@ -277,6 +249,9 @@ impl SourceManager for SoundCloudAudioSourceManager {
 
     async fn load_item(&self, identifier: &str) -> Result<Option<LoadResult>, SourceError> {
         if let Some(query) = identifier.strip_prefix("scsearch:") {
+            if !self.search_enabled {
+                return Ok(None);
+            }
             return self.load_search(query).await;
         }
 
@@ -332,6 +307,9 @@ impl SourceManager for SoundCloudAudioSourceManager {
 
         let sc_track: ScTrack =
             serde_json::from_value(val).map_err(|e| SourceError::Internal(e.to_string()))?;
+        if !self.keep_track(&sc_track) {
+            return Ok(None);
+        }
         Ok(Some(LoadResult::Track(Self::to_protocol_track(&sc_track)?)))
     }
 
@@ -371,18 +349,22 @@ impl SourceManager for SoundCloudAudioSourceManager {
                     .contains("audio/mp4")
         });
 
-        if let Some(transcoding) = hls_fmp4 {
-            return self.fetch_hls_fmp4(&transcoding.url, &cid).await;
-        }
-
-        let transcoding = transcodings
+        let progressive = transcodings
             .iter()
             .find(|t| full(t) && t.format.protocol == "progressive")
             .or_else(|| {
                 transcodings
                     .iter()
                     .find(|t| !t.drm && !t.snipped && t.format.protocol == "progressive")
-            })
+            });
+
+        if progressive.is_none()
+            && let Some(transcoding) = hls_fmp4
+        {
+            return self.fetch_hls_fmp4(&transcoding.url, &cid).await;
+        }
+
+        let transcoding = progressive
             .ok_or_else(|| SourceError::Internal("no playable SoundCloud stream".into()))?;
 
         let transcoding_url = url::Url::parse_with_params(&transcoding.url, &[("client_id", &cid)])
@@ -397,18 +379,11 @@ impl SourceManager for SoundCloudAudioSourceManager {
             .await
             .map_err(|e| SourceError::Http(e.to_string()))?;
 
-        let bytes = self
-            .client
-            .get(&stream_info.url)
-            .send()
-            .await
-            .map_err(|e| SourceError::Http(e.to_string()))?
-            .bytes()
-            .await
-            .map_err(|e| SourceError::Http(e.to_string()))?;
+        let source =
+            HttpRangeSource::open(self.client.clone(), stream_info.url.clone(), Vec::new()).await?;
 
         Ok(OpenedAudioStream {
-            source: Box::new(Cursor::new(bytes.to_vec())),
+            source: Box::new(source),
             hint_ext: Some("mp3".into()),
             url: Some(stream_info.url.clone()),
             headers: Vec::new(),

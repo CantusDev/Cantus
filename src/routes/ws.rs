@@ -1,16 +1,17 @@
 use super::{ApiError, json_error};
-use crate::state::{AppState, ClientSession};
+use crate::state::{AppState, ClientSession, now_ms};
 use axum::extract::State;
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use cantus_protocol::Message;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use tokio::sync::mpsc;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 pub(super) async fn ws_handler(
@@ -29,6 +30,13 @@ pub(super) async fn ws_handler(
                 "/v4/websocket",
             )
         })?;
+    if user_id.parse::<u64>().map_or(true, |id| id == 0) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Invalid User-Id header.",
+            "/v4/websocket",
+        ));
+    }
 
     let client_name = headers
         .get("client-name")
@@ -40,8 +48,21 @@ pub(super) async fn ws_handler(
         .get("session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let resumed = resume_id.as_deref().is_some_and(|id| {
+        state
+            .sessions
+            .read()
+            .get(id)
+            .is_some_and(|sess| sess.lock().resuming)
+    });
 
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, state, user_id, client_name, resume_id)))
+    let mut response =
+        ws.on_upgrade(move |socket| handle_ws(socket, state, user_id, client_name, resume_id));
+    response.headers_mut().insert(
+        "session-resumed",
+        HeaderValue::from_static(if resumed { "true" } else { "false" }),
+    );
+    Ok(response)
 }
 
 fn setup_session(
@@ -72,11 +93,48 @@ fn setup_session(
             disconnected_at: None,
             players: HashMap::new(),
             ws_tx: Some(tx.clone()),
-            pending_events: Mutex::new(Vec::new()),
+            pending_events: Mutex::new(VecDeque::new()),
+            pending_drops: AtomicU64::new(0),
+            events_sent: AtomicU64::new(0),
         })),
     );
     drop(sessions);
     (new_id, false)
+}
+
+fn resume_messages(state: &AppState, session_id: &str) -> Vec<Message> {
+    let pending = {
+        let sessions = state.sessions.read();
+        sessions
+            .get(session_id)
+            .map(|s| std::mem::take(&mut *s.lock().pending_events.lock()))
+            .unwrap_or_default()
+    };
+    let now = now_ms();
+    let updates: Vec<Message> = {
+        let sessions = state.sessions.read();
+        sessions
+            .get(session_id)
+            .map(|sess| {
+                let guard = sess.lock();
+                guard
+                    .players
+                    .values()
+                    .map(|gp| {
+                        let (connected, ping) = gp
+                            .voice_conn
+                            .as_ref()
+                            .map_or((false, -1), |c| (c.is_connected(), c.ping_ms()));
+                        Message::PlayerUpdate {
+                            state: gp.audio.lock().state(connected, ping, now),
+                            guild_id: gp.guild_id.clone(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    pending.into_iter().chain(updates).collect()
 }
 
 async fn handle_ws(
@@ -87,7 +145,7 @@ async fn handle_ws(
     resume_id: Option<String>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-    let (session_id, resumed) = setup_session(&state, &tx, user_id, resume_id.as_deref());
+    let (session_id, resumed) = setup_session(&state, &tx, user_id.clone(), resume_id.as_deref());
 
     info!(
         session_id = %session_id,
@@ -99,16 +157,14 @@ async fn handle_ws(
         resumed,
         session_id: session_id.clone(),
     });
+    state.dispatch_plugin_event(serde_json::json!({
+        "type": "WebSocketOpenEvent",
+        "sessionId": session_id,
+        "userId": user_id,
+    }));
     if resumed {
-        let pending = {
-            let sessions = state.sessions.read();
-            sessions
-                .get(&session_id)
-                .map(|s| std::mem::take(&mut *s.lock().pending_events.lock()))
-                .unwrap_or_default()
-        };
-        for ev in pending {
-            let _ = tx.send(ev);
+        for msg in resume_messages(&state, &session_id) {
+            let _ = tx.send(msg);
         }
     }
 
@@ -123,11 +179,32 @@ async fn handle_ws(
         }
     });
 
+    let mut close_code = 1000u16;
+    let mut close_reason = String::new();
+    let mut by_remote = false;
     while let Some(Ok(msg)) = ws_rx.next().await {
-        if matches!(msg, WsMsg::Close(_)) {
-            break;
+        match msg {
+            WsMsg::Close(frame) => {
+                if let Some(frame) = frame {
+                    close_code = frame.code;
+                    close_reason = frame.reason.to_string();
+                    by_remote = true;
+                }
+                break;
+            }
+            WsMsg::Text(text) => {
+                warn!(session_id = %session_id, message = %text, "Ignoring text message from client (binary messages only)");
+            }
+            WsMsg::Binary(_) | WsMsg::Ping(_) | WsMsg::Pong(_) => {}
         }
     }
+    state.dispatch_plugin_event(serde_json::json!({
+        "type": "WebSocketClosedEvent",
+        "sessionId": session_id,
+        "code": close_code,
+        "reason": close_reason,
+        "byRemote": by_remote,
+    }));
 
     writer.abort();
     let should_remove = {

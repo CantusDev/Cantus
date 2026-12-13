@@ -35,7 +35,7 @@ Cantus is a drop-in audio node for Discord bots. Point any existing Lavalink v4 
 
 - **Lavalink v4 API** — `/v4/loadtracks`, `/v4/loadsearch`, `/v4/decodetrack`, `/v4/sessions`, `/v4/lyrics`, `/v4/routeplanner`, `/v4/plugins`, and `/v4/websocket`
 - **Audio Engine** — `symphonia` decoding, `rubato` resampling, `audiopus` 48 kHz stereo encoding, and 10 built-in DSP filters (`volume`, `equalizer`, `karaoke`, `timescale`, `tremolo`, `vibrato`, `distortion`, `rotation`, `channelMix`, `lowPass`)
-- **Built-in Sources** — HTTP, local files, SoundCloud, and Bandcamp (extensible via plugins like [`cantus-yt`](https://github.com/CantusDev/cantus-yt) and [`cantus-src`](https://github.com/CantusDev/cantus-src))
+- **Built-in Sources** — HTTP/HLS, local files, SoundCloud, Bandcamp, Twitch, Vimeo, and NicoNico (extensible via plugins like [`cantus-yt`](https://github.com/CantusDev/cantus-yt) and [`cantus-src`](https://github.com/CantusDev/cantus-src))
 - **Discord Voice** — Voice Gateway v8, AEAD RTP encryption, paced 20 ms frame loop, and DAVE E2EE
 - **RoutePlanner** — IPv4/IPv6 CIDR rotation (`Rotating`, `Nano`, `RotatingNano`, `Balancing`)
 - **Observability** — Structured `tracing` logs and optional Prometheus `/metrics`
@@ -65,12 +65,24 @@ address = "0.0.0.0"
 password = "youshallnotpass"
 playerUpdateInterval = 5
 trackStuckThresholdMs = 10000
+opusEncodingQuality = 10
+# memoryBudget = "512MB"   # reported /v4/stats heap-like ratio
 
 [cantus.server.sources]
 http = true
 local = false
 soundcloud = true
 bandcamp = true
+twitch = true
+vimeo = true
+nico = false
+
+[timeouts]
+connectTimeoutMs = 10000
+socketTimeoutMs = 30000
+
+[logging.level]
+root = "info"
 
 [metrics.prometheus]
 enabled = false
@@ -90,13 +102,41 @@ Plugins live under `plugins/` with an optional `plugin.toml` manifest (compiled 
 | `wasm` | Sandboxed WebAssembly (`wasmi`) | Portable, sandboxed source & event plugins |
 | `script` | Managed interpreter (`node`, `bun`, `python3`, `lua`, `sh`) | Quick source resolvers without compilation |
 
+### Plugin runtime diagnostics
+
+- `GET /v4/plugins/status` reports protocol version, PID, restarts, RPC errors, quarantine state, and route planner capability for every plugin; `GET /v4/plugins/<name>/logs` returns the last 200 log lines.
+- Prometheus exposes player, session, event, event-drop, and per-source counters alongside `cantus_plugin_up`, `cantus_plugin_restarts_total`, and `cantus_plugin_rpc_errors_total`; the full list lives in [`docs/compat.md`](docs/compat.md#observability).
+- Every plugin stderr line is merged into the main log with its plugin name and parsed level (`logs/cantus.log`), and a raw copy is kept at `logs/plugins/<name>.log`.
+- Plugins that return a `log` notification (or Wasm guests using the `env.log` import) are logged with structured levels too.
+- A plugin that exits, hangs, or stops answering `ping` is restarted with exponential backoff; after five failed attempts it is quarantined and surfaced in the status endpoint and metrics.
+
+Plugins speak protocol `1` only and advertise capabilities during `handshake`. The `routeplanner` capability makes Cantus inject a `routePlannerAddress` into `load_item`/`open_stream`; core-side media fetching is then bound to the same address. Plugins that do not advertise it keep working, with a one-time warning, unless `strictPluginRoutePlanner = true` is set in `[cantus.server.ratelimit]`. Plugins that declare `roles: ["service"]` are callable by other plugins through the host broker (`call_service`), gated by `[plugins.<name>.host]`. The same table can restrict which hosts a plugin may have the node fetch (`allowStreamHosts`, `denyStreamHosts`). Plugin log verbosity can be tuned with `pluginLevel` in `[logging]`.
+
 See [`plugins-sdk/README.md`](plugins-sdk/README.md) for the plugin protocol and manifest spec.
+
+## Operations
+
+- `GET /health` is an unauthenticated liveness probe returning `status`, `version`, `uptimeSeconds`, and `players`.
+- `SIGTERM` and `SIGINT` stop players and voice connections, stop accepting requests, and exit within five seconds.
+- Startup logs a warning while `server.password` is still `youshallnotpass`.
 
 ## Development
 
 ```bash
 cargo check --workspace
 cargo test --workspace
+```
+
+Verify a plugin implementation against the executable spec:
+
+```bash
+cargo run -p cantus-plugin-conformance -- ./plugins/my-plugin/run
+```
+
+Run the end-to-end livetest (real node, mock plugin, REST, logs, metrics):
+
+```bash
+./scripts/livetest.sh
 ```
 
 ## Credits

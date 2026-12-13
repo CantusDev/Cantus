@@ -19,6 +19,7 @@ members = [
     "crates/cantus-voice",
     "crates/cantus-plugin-api",
     "crates/cantus-plugin-host",
+    "crates/cantus-plugin-conformance",
 ]
 
 [workspace.package]

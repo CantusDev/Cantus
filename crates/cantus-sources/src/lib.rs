@@ -1,13 +1,24 @@
 pub mod bandcamp;
+mod hls;
 pub mod http;
+mod http_range;
+mod live_hls;
 pub mod local;
+pub mod nico;
 pub mod registry;
 pub mod route_planner;
 pub mod soundcloud;
+pub mod twitch;
+pub mod vimeo;
 
 pub use bandcamp::BandcampAudioSourceManager;
 pub use http::HttpAudioSourceManager;
+pub use http_range::HttpRangeSource;
+pub use live_hls::HlsMediaSource;
 pub use local::LocalAudioSourceManager;
+pub use nico::NicoAudioSourceManager;
 pub use registry::{OpenedAudioStream, SourceError, SourceManager, SourceManagerRegistry};
 pub use route_planner::{PlannerStrategy, RoutePlanner, RoutePlannerConfig};
 pub use soundcloud::SoundCloudAudioSourceManager;
+pub use twitch::TwitchAudioSourceManager;
+pub use vimeo::VimeoAudioSourceManager;

@@ -1,7 +1,7 @@
 use crate::format::{CHANNELS, FRAME_SAMPLES, PcmBuffer, SAMPLE_RATE};
 use audiopus::coder::Encoder as OpusEncoder;
 use audiopus::{Application, Bitrate, Channels, SampleRate};
-use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
+use rubato::audioadapter_buffers::direct::{SequentialSliceOfSlices, SequentialSliceOfVecs};
 use rubato::{
     Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
     WindowFunction,
@@ -26,6 +26,10 @@ pub enum AudioDecodeError {
     NoAudioTrack,
     #[error("resampler error: {0}")]
     Resampler(String),
+    #[error("seek failed: {0}")]
+    Seek(String),
+    #[error("decode worker error: {0}")]
+    Worker(String),
     #[error("opus encoder error: {0}")]
     Opus(#[from] audiopus::Error),
 }
@@ -37,11 +41,15 @@ pub struct SymphoniaDecoder {
     source_channels: usize,
     source_sample_rate: u32,
     resampler: Option<Async<f32>>,
+    decode_buf: Vec<f32>,
     resample_in_left: Vec<f32>,
     resample_in_right: Vec<f32>,
+    resample_out: [Vec<f32>; CHANNELS],
     pending_left: Vec<f32>,
     pending_right: Vec<f32>,
     eof: bool,
+    seekable: bool,
+    rates_logged: bool,
 }
 
 pub enum AnyDecoder {
@@ -57,6 +65,7 @@ impl SymphoniaDecoder {
         source: Box<dyn MediaSource>,
         hint_ext: Option<&str>,
     ) -> Result<Self, AudioDecodeError> {
+        let seekable = source.is_seekable();
         let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
         let mut hint = Hint::new();
         if let Some(ext) = hint_ext {
@@ -96,11 +105,15 @@ impl SymphoniaDecoder {
             source_channels,
             source_sample_rate,
             resampler: None,
+            decode_buf: Vec::new(),
             resample_in_left: Vec::with_capacity(FRAME_SAMPLES * 4),
             resample_in_right: Vec::with_capacity(FRAME_SAMPLES * 4),
+            resample_out: [Vec::new(), Vec::new()],
             pending_left: Vec::with_capacity(FRAME_SAMPLES * 4),
             pending_right: Vec::with_capacity(FRAME_SAMPLES * 4),
             eof: false,
+            seekable,
+            rates_logged: false,
         })
     }
 
@@ -109,6 +122,9 @@ impl SymphoniaDecoder {
     /// # Errors
     /// Returns [`AudioDecodeError`] if the underlying format reader fails to seek.
     pub fn seek(&mut self, position_ms: u64) -> Result<(), AudioDecodeError> {
+        if !self.seekable {
+            return Err(AudioDecodeError::Seek("stream is not seekable".into()));
+        }
         let time =
             Time::try_from_nanos_u128(u128::from(position_ms) * 1_000_000).unwrap_or_default();
         self.format.seek(
@@ -144,17 +160,19 @@ impl SymphoniaDecoder {
                 oversampling_factor: 128,
                 window: WindowFunction::BlackmanHarris2,
             };
-            self.resampler = Some(
-                Async::<f32>::new_sinc(
-                    f64::from(SAMPLE_RATE) / f64::from(input_rate),
-                    2.0,
-                    &params,
-                    FRAME_SAMPLES,
-                    CHANNELS,
-                    FixedAsync::Input,
-                )
-                .map_err(|e| AudioDecodeError::Resampler(e.to_string()))?,
-            );
+            let resampler = Async::<f32>::new_sinc(
+                f64::from(SAMPLE_RATE) / f64::from(input_rate),
+                2.0,
+                &params,
+                FRAME_SAMPLES,
+                CHANNELS,
+                FixedAsync::Input,
+            )
+            .map_err(|e| AudioDecodeError::Resampler(e.to_string()))?;
+            let max_out = resampler.output_frames_max();
+            self.resample_out[0].resize(max_out, 0.0);
+            self.resample_out[1].resize(max_out, 0.0);
+            self.resampler = Some(resampler);
             self.source_sample_rate = input_rate;
             self.resample_in_left.clear();
             self.resample_in_right.clear();
@@ -164,7 +182,7 @@ impl SymphoniaDecoder {
 
     fn resolved_input_rate(spec_rate: u32, container_rate: u32) -> u32 {
         if spec_rate > 0 && container_rate > 0 && container_rate == spec_rate.saturating_mul(2) {
-            tracing::info!(
+            tracing::debug!(
                 spec_rate,
                 container_rate,
                 "using container rate for SBR/HE-AAC decoded output"
@@ -174,7 +192,7 @@ impl SymphoniaDecoder {
             && (container_rate == 0 || container_rate == spec_rate)
         {
             let out = spec_rate * 2;
-            tracing::info!(
+            tracing::debug!(
                 spec_rate,
                 chosen_rate = out,
                 container_rate,
@@ -220,7 +238,9 @@ impl SymphoniaDecoder {
                         let spec = decoded.spec();
                         (spec.rate(), spec.channels().count().max(1))
                     };
-                    let mut samples = vec![0.0f32; frames * ch_count];
+                    let mut samples = std::mem::take(&mut self.decode_buf);
+                    samples.clear();
+                    samples.resize(frames * ch_count, 0.0);
                     decoded.copy_to_slice_interleaved(&mut samples);
                     return Ok(Some((samples, spec_rate, ch_count)));
                 }
@@ -231,52 +251,56 @@ impl SymphoniaDecoder {
     }
 
     fn push_pcm_samples(&mut self, samples: &[f32], ch_count: usize) {
-        let mut chunk_l = Vec::with_capacity(samples.len() / ch_count.max(1));
-        let mut chunk_r = Vec::with_capacity(samples.len() / ch_count.max(1));
-        for frame in samples.chunks_exact(ch_count) {
-            let l = frame[0];
-            let r = if ch_count >= 2 { frame[1] } else { frame[0] };
-            chunk_l.push(l);
-            chunk_r.push(r);
+        let channels = ch_count.max(1);
+        let frames = samples.len() / channels;
+        if self.resampler.is_none() {
+            self.pending_left.reserve(frames);
+            self.pending_right.reserve(frames);
+            for frame in samples.chunks_exact(channels) {
+                self.pending_left.push(frame[0]);
+                self.pending_right
+                    .push(if channels >= 2 { frame[1] } else { frame[0] });
+            }
+            return;
         }
 
-        if let Some(resampler) = &mut self.resampler {
-            self.resample_in_left.extend_from_slice(&chunk_l);
-            self.resample_in_right.extend_from_slice(&chunk_r);
-            let max_out = resampler.output_frames_max();
-            let mut out_vecs = vec![vec![0.0f32; max_out]; CHANNELS];
-            while self.resample_in_left.len() >= FRAME_SAMPLES {
-                let in_vecs = [
-                    self.resample_in_left
-                        .drain(..FRAME_SAMPLES)
-                        .collect::<Vec<f32>>(),
-                    self.resample_in_right
-                        .drain(..FRAME_SAMPLES)
-                        .collect::<Vec<f32>>(),
-                ];
-                let Ok(input_adapter) =
-                    SequentialSliceOfVecs::new(&in_vecs, CHANNELS, FRAME_SAMPLES)
-                else {
-                    return;
-                };
-                let Ok(mut out_adapter) =
-                    SequentialSliceOfVecs::new_mut(&mut out_vecs, CHANNELS, max_out)
-                else {
-                    return;
-                };
-                let Ok((_, out_frames)) =
-                    resampler.process_into_buffer(&input_adapter, &mut out_adapter, None)
-                else {
-                    return;
-                };
-                self.pending_left
-                    .extend_from_slice(&out_vecs[0][..out_frames]);
-                self.pending_right
-                    .extend_from_slice(&out_vecs[1][..out_frames]);
-            }
-        } else {
-            self.pending_left.extend_from_slice(&chunk_l);
-            self.pending_right.extend_from_slice(&chunk_r);
+        self.resample_in_left.reserve(frames);
+        self.resample_in_right.reserve(frames);
+        for frame in samples.chunks_exact(channels) {
+            self.resample_in_left.push(frame[0]);
+            self.resample_in_right
+                .push(if channels >= 2 { frame[1] } else { frame[0] });
+        }
+
+        let max_out = self.resample_out[0].len();
+        while self.resample_in_left.len() >= FRAME_SAMPLES {
+            let input = [
+                &self.resample_in_left[..FRAME_SAMPLES],
+                &self.resample_in_right[..FRAME_SAMPLES],
+            ];
+            let Ok(input_adapter) = SequentialSliceOfSlices::new(&input, CHANNELS, FRAME_SAMPLES)
+            else {
+                return;
+            };
+            let Ok(mut out_adapter) =
+                SequentialSliceOfVecs::new_mut(&mut self.resample_out, CHANNELS, max_out)
+            else {
+                return;
+            };
+            let Some(resampler) = self.resampler.as_mut() else {
+                return;
+            };
+            let Ok((_, out_frames)) =
+                resampler.process_into_buffer(&input_adapter, &mut out_adapter, None)
+            else {
+                return;
+            };
+            self.pending_left
+                .extend_from_slice(&self.resample_out[0][..out_frames]);
+            self.pending_right
+                .extend_from_slice(&self.resample_out[1][..out_frames]);
+            self.resample_in_left.drain(..FRAME_SAMPLES);
+            self.resample_in_right.drain(..FRAME_SAMPLES);
         }
     }
 
@@ -292,11 +316,13 @@ impl SymphoniaDecoder {
             };
             let container_rate = self.source_sample_rate;
             let input_rate = Self::resolved_input_rate(spec_rate, container_rate);
-            let should_log = self.resampler.is_none()
+            let should_log = !self.rates_logged
+                && self.resampler.is_none()
                 && self.pending_left.is_empty()
                 && self.pending_right.is_empty();
             if should_log {
-                tracing::info!(
+                self.rates_logged = true;
+                tracing::debug!(
                     spec_rate,
                     input_rate,
                     container_rate,
@@ -306,6 +332,7 @@ impl SymphoniaDecoder {
             }
             self.ensure_resampler(input_rate)?;
             self.push_pcm_samples(&samples, ch_count);
+            self.decode_buf = samples;
             let _ = self.source_channels;
         }
 
@@ -373,6 +400,7 @@ pub fn open_decoder(
     _headers: Vec<(String, String)>,
     start_ms: Option<u64>,
 ) -> Result<AnyDecoder, AudioDecodeError> {
+    let seekable = source.is_seekable();
     let mss = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     if let Some(ext) = hint_ext {
@@ -422,11 +450,15 @@ pub fn open_decoder(
         source_channels,
         source_sample_rate,
         resampler: None,
+        decode_buf: Vec::new(),
         resample_in_left: Vec::with_capacity(FRAME_SAMPLES * 4),
         resample_in_right: Vec::with_capacity(FRAME_SAMPLES * 4),
+        resample_out: [Vec::new(), Vec::new()],
         pending_left: Vec::with_capacity(FRAME_SAMPLES * 4),
         pending_right: Vec::with_capacity(FRAME_SAMPLES * 4),
         eof: false,
+        seekable,
+        rates_logged: false,
     };
     if let Some(pos) = start_ms.filter(|p| *p > 0) {
         dec.seek(pos)?;
@@ -435,6 +467,7 @@ pub fn open_decoder(
 }
 pub struct OpusFrameEncoder {
     encoder: OpusEncoder,
+    interleaved: Vec<f32>,
     output_buf: Vec<u8>,
 }
 
@@ -443,13 +476,14 @@ impl OpusFrameEncoder {
     ///
     /// # Errors
     /// Returns [`AudioDecodeError::Opus`] if libopus initialization fails.
-    pub fn new() -> Result<Self, AudioDecodeError> {
+    pub fn new(quality: u8) -> Result<Self, AudioDecodeError> {
         let mut encoder =
             OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)?;
         encoder.set_bitrate(Bitrate::BitsPerSecond(128_000))?;
-        let _ = encoder.set_complexity(5);
+        let _ = encoder.set_complexity(quality.min(10));
         Ok(Self {
             encoder,
+            interleaved: Vec::with_capacity(FRAME_SAMPLES * CHANNELS),
             output_buf: vec![0u8; 4000],
         })
     }
@@ -459,10 +493,21 @@ impl OpusFrameEncoder {
     /// # Errors
     /// Returns [`AudioDecodeError::Opus`] if encoding fails.
     pub fn encode_pcm(&mut self, pcm: &PcmBuffer) -> Result<Vec<u8>, AudioDecodeError> {
-        let interleaved = pcm.to_interleaved();
+        let frames = pcm.len();
+        self.interleaved.resize(frames * CHANNELS, 0.0);
+        for (index, out) in self
+            .interleaved
+            .as_chunks_mut::<CHANNELS>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            out[0] = pcm.channels[0][index];
+            out[1] = pcm.channels[1][index];
+        }
         let len = self
             .encoder
-            .encode_float(&interleaved, &mut self.output_buf)?;
+            .encode_float(&self.interleaved, &mut self.output_buf)?;
         Ok(self.output_buf[..len].to_vec())
     }
 }

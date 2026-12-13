@@ -93,7 +93,7 @@ fn all_ten_filters_process_without_nan_or_panic() {
 fn wav_decode_and_opus_encode_pipeline() {
     let wav = make_sine_wav(440, 100);
     let mut decoder = SymphoniaDecoder::open(Box::new(Cursor::new(wav)), Some("wav")).unwrap();
-    let mut encoder = OpusFrameEncoder::new().unwrap();
+    let mut encoder = OpusFrameEncoder::new(10).unwrap();
     let mut pcm = PcmBuffer::with_capacity(FRAME_SAMPLES);
 
     let mut frames = 0;
@@ -116,6 +116,7 @@ fn audio_player_lifecycle_emits_start_and_end() {
         Arc::new(HashMap::new()),
         tx,
         5000,
+        10,
     )
     .unwrap();
 

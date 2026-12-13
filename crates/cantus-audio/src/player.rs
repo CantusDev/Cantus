@@ -5,8 +5,20 @@ use cantus_protocol::{AudioTrackEndReason, Exception, Filters, PlayerState, Seve
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use symphonia::core::io::MediaSource;
 use tokio::sync::mpsc;
+
+const DECODE_AHEAD_FRAMES: usize = 50;
+const FIRST_FRAME_WAIT_MS: u64 = 5;
+const SEEK_ACK_WAIT_MS: u64 = 200;
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
 
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
@@ -35,12 +47,60 @@ pub enum PlayerEvent {
     },
 }
 
+enum WorkerOutput {
+    Frame {
+        opus: Vec<u8>,
+        position_ms: u64,
+        epoch: u64,
+    },
+    Loss {
+        epoch: u64,
+    },
+    End {
+        epoch: u64,
+    },
+    Error {
+        message: String,
+        epoch: u64,
+    },
+}
+
+enum WorkerCommand {
+    Seek {
+        position_ms: u64,
+        epoch: u64,
+        ack: SyncSender<Result<(), String>>,
+    },
+    Volume {
+        volume: i32,
+        epoch: u64,
+    },
+    Filters {
+        filters: Box<FilterChain>,
+        epoch: u64,
+    },
+    Stop,
+}
+
 struct ActiveTrack {
     track: Track,
-    decoder: AnyDecoder,
+    frames: Receiver<WorkerOutput>,
+    controls: Sender<WorkerCommand>,
     position_ms: u64,
     end_time_ms: Option<u64>,
-    stuck_frames: u64,
+    epoch: u64,
+}
+
+impl ActiveTrack {
+    fn shutdown(&self) {
+        let _ = self.controls.send(WorkerCommand::Stop);
+    }
+}
+
+fn positioned_track(active: &ActiveTrack) -> Track {
+    let mut track = active.track.clone();
+    track.info.position = i64::try_from(active.position_ms).unwrap_or(i64::MAX);
+    track
 }
 
 pub struct AudioPlayer {
@@ -51,11 +111,10 @@ pub struct AudioPlayer {
     filter_chain: FilterChain,
     plugin_factories: Arc<HashMap<String, Arc<dyn DspPluginFactory>>>,
     active: Option<ActiveTrack>,
-    encoder: OpusFrameEncoder,
-    pcm_scratch: PcmBuffer,
     events_tx: mpsc::UnboundedSender<PlayerEvent>,
-    stuck_threshold_frames: u64,
-    frame_stats: FrameCounters,
+    stuck_threshold_ms: u64,
+    opus_encoding_quality: u8,
+    loss: AudioLossCounter,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -63,6 +122,74 @@ pub struct FrameCounters {
     pub sent: i32,
     pub nulled: i32,
     pub deficit: i32,
+}
+
+#[derive(Debug, Default)]
+struct AudioLossCounter {
+    cur_minute: i64,
+    cur_sent: u64,
+    cur_nulled: u64,
+    last_sent: u64,
+    last_nulled: u64,
+    playing_since_ms: Option<i64>,
+    last_started_ms: Option<i64>,
+    last_ended_ms: Option<i64>,
+}
+
+impl AudioLossCounter {
+    fn check_minute(&mut self) {
+        let minute = now_ms() / 60_000;
+        if self.cur_minute != minute {
+            if self.cur_minute != 0 {
+                self.last_sent = self.cur_sent;
+                self.last_nulled = self.cur_nulled;
+            }
+            self.cur_sent = 0;
+            self.cur_nulled = 0;
+            self.cur_minute = minute;
+        }
+    }
+
+    fn on_success(&mut self) {
+        self.check_minute();
+        self.cur_sent += 1;
+    }
+
+    fn on_loss(&mut self) {
+        self.check_minute();
+        self.cur_nulled += 1;
+    }
+
+    fn on_start(&mut self) {
+        let now = now_ms();
+        self.last_started_ms = Some(now);
+        let gap = self
+            .last_ended_ms
+            .map_or(i64::MAX, |ended| now.saturating_sub(ended));
+        if gap > 100 || self.playing_since_ms.is_none() {
+            self.playing_since_ms = Some(now);
+            self.last_ended_ms = None;
+        }
+    }
+
+    fn on_end(&mut self) {
+        self.last_ended_ms = Some(now_ms());
+    }
+
+    fn snapshot(&self, playing: bool) -> Option<FrameCounters> {
+        if !playing {
+            return None;
+        }
+        let since = self.playing_since_ms?;
+        if now_ms().saturating_sub(since) < 60_000 {
+            return None;
+        }
+        Some(FrameCounters {
+            sent: i32::try_from(self.last_sent).unwrap_or(i32::MAX),
+            nulled: i32::try_from(self.last_nulled).unwrap_or(i32::MAX),
+            deficit: 0,
+        })
+    }
 }
 
 impl AudioPlayer {
@@ -76,7 +203,9 @@ impl AudioPlayer {
         plugin_factories: Arc<HashMap<String, Arc<dyn DspPluginFactory>>>,
         events_tx: mpsc::UnboundedSender<PlayerEvent>,
         track_stuck_threshold_ms: u64,
+        opus_encoding_quality: u8,
     ) -> Result<Self, AudioDecodeError> {
+        OpusFrameEncoder::new(opus_encoding_quality)?;
         Ok(Self {
             session_id,
             guild_id,
@@ -85,11 +214,10 @@ impl AudioPlayer {
             filter_chain: FilterChain::default(),
             plugin_factories,
             active: None,
-            encoder: OpusFrameEncoder::new()?,
-            pcm_scratch: PcmBuffer::with_capacity(FRAME_SAMPLES),
             events_tx,
-            stuck_threshold_frames: (track_stuck_threshold_ms / FRAME_DURATION_MS).max(1),
-            frame_stats: FrameCounters::default(),
+            stuck_threshold_ms: track_stuck_threshold_ms,
+            opus_encoding_quality,
+            loss: AudioLossCounter::default(),
         })
     }
 
@@ -106,55 +234,101 @@ impl AudioPlayer {
         end_time_ms: Option<u64>,
     ) -> Result<(), AudioDecodeError> {
         let decoder = open_decoder(source, hint_ext, None, Vec::new(), start_position_ms)?;
-        self.play_decoder(track, decoder, start_position_ms, end_time_ms);
-        Ok(())
+        self.play_decoder(track, decoder, start_position_ms, end_time_ms)
     }
 
+    /// Starts playing an already opened decoder.
+    ///
+    /// # Errors
+    /// Returns [`AudioDecodeError`] if the Opus encoder or decode worker cannot start.
     pub fn play_decoder(
         &mut self,
         track: Track,
         decoder: AnyDecoder,
         start_position_ms: Option<u64>,
         end_time_ms: Option<u64>,
-    ) {
+    ) -> Result<(), AudioDecodeError> {
         if let Some(prev) = self.active.take() {
+            prev.shutdown();
+            self.loss.on_end();
             let _ = self.events_tx.send(PlayerEvent::TrackEnd {
                 session_id: self.session_id.clone(),
                 guild_id: self.guild_id.clone(),
-                track: prev.track,
+                track: positioned_track(&prev),
                 reason: AudioTrackEndReason::Replaced,
             });
         }
 
-        let pos = start_position_ms.unwrap_or(0);
+        let encoder = OpusFrameEncoder::new(self.opus_encoding_quality)?;
+        let filters =
+            FilterChain::from_protocol(self.filter_chain.raw.clone(), &self.plugin_factories);
+        let (frame_tx, frame_rx) = sync_channel(DECODE_AHEAD_FRAMES);
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        let volume = self.volume;
+        let position_ms = start_position_ms.unwrap_or(0);
+        let stuck_threshold_frames = (self.stuck_threshold_ms / FRAME_DURATION_MS).max(1);
+        let worker_name = format!("cantus-decode-{}", self.guild_id);
+        std::thread::Builder::new()
+            .name(worker_name)
+            .spawn(move || {
+                decode_worker(
+                    WorkerParams {
+                        decoder,
+                        encoder,
+                        filters,
+                        volume,
+                        position_ms,
+                        stuck_threshold_frames,
+                    },
+                    &frame_tx,
+                    &control_rx,
+                );
+            })
+            .map_err(|e| AudioDecodeError::Worker(e.to_string()))?;
+
         self.filter_chain.reset();
+        self.loss.on_start();
+        let mut start_track = track.clone();
+        start_track.info.position = i64::try_from(position_ms).unwrap_or(i64::MAX);
         let _ = self.events_tx.send(PlayerEvent::TrackStart {
             session_id: self.session_id.clone(),
             guild_id: self.guild_id.clone(),
-            track: track.clone(),
+            track: start_track,
         });
 
         self.active = Some(ActiveTrack {
             track,
-            decoder,
-            position_ms: pos,
+            frames: frame_rx,
+            controls: control_tx,
+            position_ms,
             end_time_ms,
-            stuck_frames: 0,
+            epoch: 1,
         });
+        Ok(())
     }
 
     pub fn stop(&mut self) {
         if let Some(prev) = self.active.take() {
+            prev.shutdown();
+            self.loss.on_end();
             let _ = self.events_tx.send(PlayerEvent::TrackEnd {
                 session_id: self.session_id.clone(),
                 guild_id: self.guild_id.clone(),
-                track: prev.track,
+                track: positioned_track(&prev),
                 reason: AudioTrackEndReason::Stopped,
             });
         }
     }
 
-    pub const fn set_paused(&mut self, paused: bool) {
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused {
+            return;
+        }
+        if paused {
+            self.loss.on_end();
+        } else {
+            self.loss.on_start();
+        }
         self.paused = paused;
     }
 
@@ -165,6 +339,13 @@ impl AudioPlayer {
 
     pub fn set_volume(&mut self, volume: i32) {
         self.volume = volume.clamp(0, 1000);
+        if let Some(active) = &mut self.active {
+            active.epoch += 1;
+            let _ = active.controls.send(WorkerCommand::Volume {
+                volume: self.volume,
+                epoch: active.epoch,
+            });
+        }
     }
 
     #[must_use]
@@ -174,6 +355,16 @@ impl AudioPlayer {
 
     pub fn set_filters(&mut self, filters: Filters) {
         self.filter_chain = FilterChain::from_protocol(filters, &self.plugin_factories);
+        if let Some(active) = &mut self.active {
+            active.epoch += 1;
+            let _ = active.controls.send(WorkerCommand::Filters {
+                filters: Box::new(FilterChain::from_protocol(
+                    self.filter_chain.raw.clone(),
+                    &self.plugin_factories,
+                )),
+                epoch: active.epoch,
+            });
+        }
     }
 
     #[must_use]
@@ -186,12 +377,22 @@ impl AudioPlayer {
     /// # Errors
     /// Returns [`AudioDecodeError`] if seeking fails.
     pub fn seek(&mut self, position_ms: u64) -> Result<(), AudioDecodeError> {
-        if let Some(active) = &mut self.active {
-            active.decoder.seek(position_ms)?;
-            active.position_ms = position_ms;
-            self.filter_chain.reset();
+        let Some(active) = &mut self.active else {
+            return Ok(());
+        };
+        active.epoch += 1;
+        let (ack_tx, ack_rx) = sync_channel(1);
+        let _ = active.controls.send(WorkerCommand::Seek {
+            position_ms,
+            epoch: active.epoch,
+            ack: ack_tx,
+        });
+        active.position_ms = position_ms;
+        self.filter_chain.reset();
+        match ack_rx.recv_timeout(Duration::from_millis(SEEK_ACK_WAIT_MS)) {
+            Ok(Ok(())) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => Ok(()),
+            Ok(Err(message)) => Err(AudioDecodeError::Seek(message)),
         }
-        Ok(())
     }
 
     pub const fn set_end_time(&mut self, end_time_ms: Option<u64>) {
@@ -209,6 +410,12 @@ impl AudioPlayer {
         })
     }
 
+    pub fn set_user_data(&mut self, user_data: serde_json::Map<String, serde_json::Value>) {
+        if let Some(active) = &mut self.active {
+            active.track.user_data = user_data;
+        }
+    }
+
     #[must_use]
     pub fn position_ms(&self) -> i64 {
         self.active
@@ -221,10 +428,9 @@ impl AudioPlayer {
         self.active.is_some() && !self.paused
     }
 
-    pub fn take_frame_stats(&mut self) -> FrameCounters {
-        let stats = self.frame_stats;
-        self.frame_stats = FrameCounters::default();
-        stats
+    #[must_use]
+    pub fn frame_stats(&self) -> Option<FrameCounters> {
+        self.loss.snapshot(self.is_playing())
     }
 
     #[must_use]
@@ -243,92 +449,249 @@ impl AudioPlayer {
         if self.paused {
             return None;
         }
-        let active = self.active.as_mut()?;
-
-        if let Some(end_ms) = active.end_time_ms
-            && active.position_ms >= end_ms
-        {
-            if let Some(finished) = self.active.take() {
-                let _ = self.events_tx.send(PlayerEvent::TrackEnd {
-                    session_id: self.session_id.clone(),
-                    guild_id: self.guild_id.clone(),
-                    track: finished.track,
-                    reason: AudioTrackEndReason::Finished,
-                });
+        loop {
+            let active = self.active.as_mut()?;
+            if let Some(end_ms) = active.end_time_ms
+                && active.position_ms >= end_ms
+            {
+                let finished = self.active.take()?;
+                finished.shutdown();
+                self.finish_track(&finished);
+                return None;
             }
-            return None;
+
+            let epoch = active.epoch;
+            let output = active
+                .frames
+                .recv_timeout(Duration::from_millis(FIRST_FRAME_WAIT_MS));
+            match output {
+                Ok(WorkerOutput::Frame {
+                    opus,
+                    position_ms,
+                    epoch: frame_epoch,
+                }) => {
+                    if frame_epoch != epoch {
+                        continue;
+                    }
+                    active.position_ms = position_ms.saturating_add(FRAME_DURATION_MS);
+                    self.loss.on_success();
+                    return Some(opus);
+                }
+                Ok(WorkerOutput::Loss { epoch: loss_epoch }) => {
+                    if loss_epoch == epoch {
+                        self.loss.on_loss();
+                    }
+                    return None;
+                }
+                Ok(WorkerOutput::End { epoch: end_epoch }) => {
+                    if end_epoch != epoch {
+                        continue;
+                    }
+                    let finished = self.active.take()?;
+                    self.finish_track(&finished);
+                    return None;
+                }
+                Ok(WorkerOutput::Error {
+                    message,
+                    epoch: error_epoch,
+                }) => {
+                    if error_epoch != epoch {
+                        continue;
+                    }
+                    let failed = self.active.take()?;
+                    self.fail_track(&failed, message);
+                    return None;
+                }
+                Err(RecvTimeoutError::Timeout) => return None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    let failed = self.active.take()?;
+                    self.fail_track(&failed, "decode worker stopped unexpectedly".into());
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn finish_track(&mut self, finished: &ActiveTrack) {
+        self.loss.on_end();
+        let _ = self.events_tx.send(PlayerEvent::TrackEnd {
+            session_id: self.session_id.clone(),
+            guild_id: self.guild_id.clone(),
+            track: positioned_track(finished),
+            reason: AudioTrackEndReason::Finished,
+        });
+    }
+
+    fn fail_track(&mut self, failed: &ActiveTrack, message: String) {
+        self.loss.on_end();
+        let threshold_ms = (self.stuck_threshold_ms / FRAME_DURATION_MS).max(1) * FRAME_DURATION_MS;
+        let _ = self.events_tx.send(PlayerEvent::TrackException {
+            session_id: self.session_id.clone(),
+            guild_id: self.guild_id.clone(),
+            track: positioned_track(failed),
+            exception: Exception {
+                message: Some(message),
+                severity: Severity::Fault,
+                cause: "cantus_audio::AudioDecodeError".into(),
+                cause_stack_trace: String::new(),
+            },
+        });
+        let _ = self.events_tx.send(PlayerEvent::TrackStuck {
+            session_id: self.session_id.clone(),
+            guild_id: self.guild_id.clone(),
+            track: positioned_track(failed),
+            threshold_ms,
+        });
+        let _ = self.events_tx.send(PlayerEvent::TrackEnd {
+            session_id: self.session_id.clone(),
+            guild_id: self.guild_id.clone(),
+            track: positioned_track(failed),
+            reason: AudioTrackEndReason::LoadFailed,
+        });
+    }
+}
+
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.shutdown();
+        }
+    }
+}
+
+fn apply_command(
+    command: WorkerCommand,
+    decoder: &mut AnyDecoder,
+    filters: &mut FilterChain,
+    volume: &mut i32,
+    epoch: &mut u64,
+    position_ms: &mut u64,
+) -> bool {
+    match command {
+        WorkerCommand::Stop => return true,
+        WorkerCommand::Seek {
+            position_ms: target,
+            epoch: next_epoch,
+            ack,
+        } => {
+            *epoch = next_epoch;
+            let result = decoder.seek(target);
+            if result.is_ok() {
+                *position_ms = target;
+                filters.reset();
+            }
+            let _ = ack.send(result.map_err(|e| e.to_string()));
+        }
+        WorkerCommand::Volume {
+            volume: next_volume,
+            epoch: next_epoch,
+        } => {
+            *epoch = next_epoch;
+            *volume = next_volume;
+        }
+        WorkerCommand::Filters {
+            filters: next_filters,
+            epoch: next_epoch,
+        } => {
+            *epoch = next_epoch;
+            *filters = *next_filters;
+        }
+    }
+    false
+}
+
+struct WorkerParams {
+    decoder: AnyDecoder,
+    encoder: OpusFrameEncoder,
+    filters: FilterChain,
+    volume: i32,
+    position_ms: u64,
+    stuck_threshold_frames: u64,
+}
+
+fn decode_worker(
+    params: WorkerParams,
+    frames: &SyncSender<WorkerOutput>,
+    controls: &Receiver<WorkerCommand>,
+) {
+    let WorkerParams {
+        mut decoder,
+        mut encoder,
+        mut filters,
+        mut volume,
+        mut position_ms,
+        stuck_threshold_frames,
+    } = params;
+    let mut pcm = PcmBuffer::with_capacity(FRAME_SAMPLES);
+    let mut epoch = 1u64;
+    let mut stuck = 0u64;
+
+    loop {
+        while let Ok(command) = controls.try_recv() {
+            if apply_command(
+                command,
+                &mut decoder,
+                &mut filters,
+                &mut volume,
+                &mut epoch,
+                &mut position_ms,
+            ) {
+                return;
+            }
         }
 
-        match active.decoder.read_frame(&mut self.pcm_scratch) {
+        match decoder.read_frame(&mut pcm) {
             Ok(true) => {
-                active.stuck_frames = 0;
-                active.position_ms += FRAME_DURATION_MS;
-
-                if self.volume != 100 {
-                    let scale = f32::from(i16::try_from(self.volume).unwrap_or(100)) / 100.0;
-                    for ch in &mut self.pcm_scratch.channels {
-                        for s in ch.iter_mut() {
-                            *s *= scale;
+                stuck = 0;
+                if volume != 100 {
+                    let scale = f32::from(i16::try_from(volume).unwrap_or(100)) / 100.0;
+                    for channel in &mut pcm.channels {
+                        for sample in channel.iter_mut() {
+                            *sample *= scale;
                         }
                     }
                 }
-
-                if self.filter_chain.is_enabled() {
-                    self.filter_chain
-                        .process(&mut self.pcm_scratch.channels, 0, FRAME_SAMPLES);
+                if filters.is_enabled() {
+                    filters.process(&mut pcm.channels, 0, FRAME_SAMPLES);
                 }
-
-                if let Ok(opus) = self.encoder.encode_pcm(&self.pcm_scratch) {
-                    self.frame_stats.sent += 1;
-                    Some(opus)
-                } else {
-                    self.frame_stats.nulled += 1;
-                    None
+                match encoder.encode_pcm(&pcm) {
+                    Ok(opus) => {
+                        if frames
+                            .send(WorkerOutput::Frame {
+                                opus,
+                                position_ms,
+                                epoch,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        position_ms = position_ms.saturating_add(FRAME_DURATION_MS);
+                    }
+                    Err(_) => {
+                        if frames.send(WorkerOutput::Loss { epoch }).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
             Ok(false) => {
-                if let Some(finished) = self.active.take() {
-                    let _ = self.events_tx.send(PlayerEvent::TrackEnd {
-                        session_id: self.session_id.clone(),
-                        guild_id: self.guild_id.clone(),
-                        track: finished.track,
-                        reason: AudioTrackEndReason::Finished,
-                    });
-                }
-                None
+                let _ = frames.send(WorkerOutput::End { epoch });
+                return;
             }
-            Err(err) => {
-                active.stuck_frames += 1;
-                self.frame_stats.nulled += 1;
-                if active.stuck_frames >= self.stuck_threshold_frames
-                    && let Some(stuck) = self.active.take()
-                {
-                    let threshold_ms = self.stuck_threshold_frames * FRAME_DURATION_MS;
-                    let _ = self.events_tx.send(PlayerEvent::TrackException {
-                        session_id: self.session_id.clone(),
-                        guild_id: self.guild_id.clone(),
-                        track: stuck.track.clone(),
-                        exception: Exception {
-                            message: Some(err.to_string()),
-                            severity: Severity::Fault,
-                            cause: "cantus_audio::AudioDecodeError".into(),
-                            cause_stack_trace: String::new(),
-                        },
+            Err(error) => {
+                stuck += 1;
+                if stuck >= stuck_threshold_frames {
+                    let _ = frames.send(WorkerOutput::Error {
+                        message: error.to_string(),
+                        epoch,
                     });
-                    let _ = self.events_tx.send(PlayerEvent::TrackStuck {
-                        session_id: self.session_id.clone(),
-                        guild_id: self.guild_id.clone(),
-                        track: stuck.track.clone(),
-                        threshold_ms,
-                    });
-                    let _ = self.events_tx.send(PlayerEvent::TrackEnd {
-                        session_id: self.session_id.clone(),
-                        guild_id: self.guild_id.clone(),
-                        track: stuck.track,
-                        reason: AudioTrackEndReason::LoadFailed,
-                    });
+                    return;
                 }
-                None
+                if frames.send(WorkerOutput::Loss { epoch }).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(FRAME_DURATION_MS));
             }
         }
     }

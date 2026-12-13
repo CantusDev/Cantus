@@ -14,5 +14,5 @@ pub struct SessionUpdate {
     #[serde(default, skip_serializing_if = "Omissible::is_omitted")]
     pub resuming: Omissible<bool>,
     #[serde(default, skip_serializing_if = "Omissible::is_omitted")]
-    pub timeout: Omissible<u64>,
+    pub timeout: Omissible<i64>,
 }

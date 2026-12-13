@@ -4,7 +4,6 @@ use crate::state::{AppState, ClientSession, GuildPlayer};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::IntoResponse;
 use cantus_audio::PlayerEvent;
 use cantus_protocol::{
     AudioTrackEndReason, DecodedTrackData, Exception, LoadResult, Omissible, Player, PlayerUpdate,
@@ -33,7 +32,14 @@ pub(super) async fn update_session(
         guard.resuming = r;
     }
     if let Omissible::Present(t) = update.timeout {
-        guard.timeout_secs = t;
+        if t <= 0 {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "Timeout must be greater than 0.",
+                &format!("/v4/sessions/{session_id}"),
+            ));
+        }
+        guard.timeout_secs = t.cast_unsigned();
     }
     let resp = Session {
         resuming: guard.resuming,
@@ -104,7 +110,8 @@ fn apply_player_sync_updates(
 ) -> Result<cantus_audio::SharedAudioPlayer, ApiError> {
     let mut sess = sess_arc.lock();
     let uid = sess.user_id.clone();
-    if !sess.players.contains_key(guild_id) {
+    let created = !sess.players.contains_key(guild_id);
+    if created {
         let audio = state
             .new_audio_player(session_id.to_string(), guild_id.to_string())
             .map_err(|e| json_error(StatusCode::INTERNAL_SERVER_ERROR, &e, path))?;
@@ -123,20 +130,39 @@ fn apply_player_sync_updates(
             },
         );
     }
+    if created {
+        state.dispatch_plugin_event(serde_json::json!({
+            "type": "PlayerCreateEvent",
+            "sessionId": session_id,
+            "guildId": guild_id,
+        }));
+    }
     let gp = sess.players.get_mut(guild_id).unwrap();
 
     if let Omissible::Present(vol) = body.volume {
         gp.audio.lock().set_volume(vol);
     }
     if let Omissible::Present(paused) = body.paused {
-        gp.audio.lock().set_paused(paused);
+        let changed = {
+            let mut audio = gp.audio.lock();
+            let changed = audio.is_paused() != paused;
+            audio.set_paused(paused);
+            changed
+        };
+        if changed {
+            state.dispatch_plugin_event(serde_json::json!({
+                "type": if paused { "PlayerPauseEvent" } else { "PlayerResumeEvent" },
+                "sessionId": session_id,
+                "guildId": guild_id,
+            }));
+        }
     }
     if let Omissible::Present(ref filters) = body.filters {
         gp.audio.lock().set_filters(filters.clone());
     }
     if let Omissible::Present(ref voice) = body.voice {
         let same_voice = gp.voice_state == *voice && gp.voice_conn.is_some();
-        info!(
+        tracing::debug!(
             guild_id = %guild_id,
             endpoint = %voice.endpoint,
             channel_id = ?voice.channel_id,
@@ -239,6 +265,7 @@ async fn start_proto_track(
         }
     };
     let title = proto_track.info.title.clone();
+    let source_name = proto_track.info.source_name.clone();
     tracing::debug!(guild_id = %guild_id, title = %title, hint_ext = ?opened.hint_ext, "starting audio decoder");
     let player_clone = Arc::clone(audio_player);
     let title_err = title.clone();
@@ -253,7 +280,7 @@ async fn start_proto_track(
         )?;
         player_clone
             .lock()
-            .play_decoder(track_for_play, audio_decoder, start_pos, end_ms);
+            .play_decoder(track_for_play, audio_decoder, start_pos, end_ms)?;
         Ok::<(), cantus_audio::AudioDecodeError>(())
     })
     .await;
@@ -288,7 +315,28 @@ async fn start_proto_track(
         }
     }
     info!(guild_id = %guild_id, title = %title, "started playing track");
+    state.record_play(&source_name, guild_id);
     Ok(())
+}
+
+async fn resolve_identifier_track(
+    state: &AppState,
+    identifier: &str,
+    path: &str,
+) -> Result<Track, ApiError> {
+    match state.sources.load_item(identifier).await {
+        LoadResult::Track(track) => Ok(track),
+        LoadResult::Search(_) | LoadResult::Playlist(_) => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Cannot play a playlist or search result.",
+            path,
+        )),
+        _ => Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "No matches found for identifier.",
+            path,
+        )),
+    }
 }
 
 async fn resolve_and_play_track(
@@ -300,6 +348,8 @@ async fn resolve_and_play_track(
     no_replace: bool,
     body: PlayerUpdate,
 ) -> Result<(), ApiError> {
+    let paused_explicit = body.paused.is_present();
+    let mut did_change = false;
     let track_action = match body.track {
         Omissible::Present(t) => Some((t.encoded, t.identifier, t.user_data)),
         Omissible::Omitted => match (body.encoded_track, body.identifier) {
@@ -332,6 +382,9 @@ async fn resolve_and_play_track(
                     audio_player.lock().stop();
                 }
                 (Omissible::Present(Some(encoded)), _) => {
+                    if !paused_explicit {
+                        audio_player.lock().set_paused(false);
+                    }
                     let mut proto_track = decode_to_protocol_track(&encoded)
                         .map_err(|e| json_error(StatusCode::BAD_REQUEST, &e, path))?;
                     if let Omissible::Present(ud) = user_data_opt {
@@ -347,23 +400,14 @@ async fn resolve_and_play_track(
                         bounds,
                     )
                     .await?;
+                    did_change = true;
                 }
                 (Omissible::Omitted, Omissible::Present(identifier)) => {
-                    let loaded = state.sources.load_item(&identifier).await;
-                    let mut proto_track = match loaded {
-                        LoadResult::Track(t) => t,
-                        LoadResult::Search(mut list) if !list.is_empty() => list.remove(0),
-                        LoadResult::Playlist(mut pl) if !pl.tracks.is_empty() => {
-                            pl.tracks.remove(0)
-                        }
-                        _ => {
-                            return Err(json_error(
-                                StatusCode::BAD_REQUEST,
-                                "No track found for identifier.",
-                                path,
-                            ));
-                        }
-                    };
+                    if !paused_explicit {
+                        audio_player.lock().set_paused(false);
+                    }
+                    let mut proto_track =
+                        resolve_identifier_track(state, &identifier, path).await?;
                     if let Omissible::Present(ud) = user_data_opt {
                         proto_track.user_data = ud;
                     }
@@ -377,15 +421,78 @@ async fn resolve_and_play_track(
                         bounds,
                     )
                     .await?;
+                    did_change = true;
                 }
-                (Omissible::Omitted, Omissible::Omitted) => {}
+                (Omissible::Omitted, Omissible::Omitted) => {
+                    if let Omissible::Present(ud) = user_data_opt {
+                        audio_player.lock().set_user_data(ud);
+                    }
+                }
             }
         }
     } else if let Omissible::Present(pos) = body.position {
-        audio_player
-            .lock()
+        let mut audio = audio_player.lock();
+        let had_track = audio.current_track().is_some();
+        audio
             .seek(pos.max(0).cast_unsigned())
             .map_err(|e| json_error(StatusCode::BAD_REQUEST, &e.to_string(), path))?;
+        drop(audio);
+        did_change = had_track;
+    }
+    if did_change {
+        state.send_player_update(session_id, guild_id);
+    }
+    Ok(())
+}
+
+fn validate_player_update(body: &PlayerUpdate, path: &str) -> Result<(), ApiError> {
+    let has_track = body.track.is_present();
+    let has_encoded = body.encoded_track.is_present();
+    let has_identifier = body.identifier.is_present();
+    if has_track && (has_encoded || has_identifier) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Cannot specify both track and encodedTrack/identifier.",
+            path,
+        ));
+    }
+    if has_encoded && has_identifier {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Cannot specify both encodedTrack and identifier.",
+            path,
+        ));
+    }
+    if let Omissible::Present(ref track) = body.track
+        && track.encoded.is_present()
+        && track.identifier.is_present()
+    {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "Cannot specify both encodedTrack and identifier.",
+            path,
+        ));
+    }
+    if let Omissible::Present(ref voice) = body.voice
+        && (voice.token.trim().is_empty()
+            || voice.endpoint.trim().is_empty()
+            || voice.session_id.trim().is_empty()
+            || voice.channel_id.is_none())
+    {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "token, endpoint, sessionId and channelId must be provided in voice state.",
+            path,
+        ));
+    }
+    if let Omissible::Present(Some(end_time)) = body.end_time
+        && end_time <= 0
+    {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "End time must be greater than 0.",
+            path,
+        ));
     }
     Ok(())
 }
@@ -397,6 +504,14 @@ pub(super) async fn update_player(
     Json(body): Json<PlayerUpdate>,
 ) -> Result<Json<Player>, ApiError> {
     let path = format!("/v4/sessions/{session_id}/players/{guild_id}");
+    let sess_arc = {
+        let sessions = state.sessions.read();
+        sessions
+            .get(&session_id)
+            .cloned()
+            .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found.", &path))?
+    };
+    validate_player_update(&body, &path)?;
     tracing::debug!(
         guild_id = %guild_id,
         has_track = matches!(body.track, Omissible::Present(_)),
@@ -410,42 +525,31 @@ pub(super) async fn update_player(
         if !invalid.is_empty() {
             return Err(json_error(
                 StatusCode::BAD_REQUEST,
-                &format!("Disabled filters used: {}", invalid.join(", ")),
+                &format!(
+                    "Following filters are disabled in the config: {}",
+                    invalid.join(", ")
+                ),
                 &path,
             ));
         }
     }
 
-    let sess_arc = {
-        let sessions = state.sessions.read();
-        sessions
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found.", &path))?
-    };
-
+    let filters_changed = body.filters.is_present();
     let audio_player =
         apply_player_sync_updates(&state, &sess_arc, &session_id, &guild_id, &path, &body)?;
-    let bg_state = Arc::clone(&state);
-    let bg_audio = Arc::clone(&audio_player);
-    let bg_session = session_id.clone();
-    let bg_guild = guild_id.clone();
-    let bg_path = path;
-    tokio::spawn(async move {
-        if let Err(err) = resolve_and_play_track(
-            &bg_state,
-            &bg_audio,
-            &bg_session,
-            &bg_guild,
-            &bg_path,
-            query.no_replace,
-            body,
-        )
-        .await
-        {
-            tracing::error!(guild_id = %bg_guild, "background track resolve/play failed (status={:?})", err.into_response().status());
-        }
-    });
+    resolve_and_play_track(
+        &state,
+        &audio_player,
+        &session_id,
+        &guild_id,
+        &path,
+        query.no_replace,
+        body,
+    )
+    .await?;
+    if filters_changed {
+        state.send_player_update(&session_id, &guild_id);
+    }
 
     let sess = sess_arc.lock();
     let gp = sess.players.get(&guild_id).unwrap();
@@ -474,6 +578,13 @@ pub(super) async fn destroy_player(
         ));
     };
     let removed = sess.lock().players.remove(&guild_id);
+    if removed.is_some() {
+        state.dispatch_plugin_event(serde_json::json!({
+            "type": "PlayerDestroyEvent",
+            "sessionId": session_id,
+            "guildId": guild_id,
+        }));
+    }
     if let Some(gp) = removed {
         gp.audio.lock().stop();
         if let Some(vc) = gp.voice_conn {

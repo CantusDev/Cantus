@@ -356,6 +356,17 @@ name = "cantus-plugin-api"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cantus-plugin-conformance"
+version = "0.1.0"
+dependencies = [
+ "cantus-protocol",
+ "parking_lot 0.13.0",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -369,7 +380,9 @@ dependencies = [
  "cantus-protocol",
  "cantus-sources",
  "libloading",
+ "parking_lot 0.13.0",
  "reqwest",
+ "serde",
  "serde_json",
  "symphonia",
  "thiserror",
@@ -399,6 +412,7 @@ dependencies = [
  "bytes",
  "cantus-audio",
  "cantus-protocol",
+ "futures-util",
  "ipnet",
  "parking_lot 0.13.0",
  "rand 0.10.5",

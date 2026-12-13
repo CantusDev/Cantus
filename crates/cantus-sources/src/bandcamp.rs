@@ -1,3 +1,4 @@
+use crate::http_range::HttpRangeSource;
 use crate::registry::{OpenedAudioStream, SourceError, SourceManager};
 use async_trait::async_trait;
 use cantus_protocol::{
@@ -7,7 +8,6 @@ use cantus_protocol::{
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::io::Cursor;
 
 pub struct BandcampAudioSourceManager {
     client: Client,
@@ -175,18 +175,12 @@ impl SourceManager for BandcampAudioSourceManager {
         &self,
         track: &DecodedTrackData,
     ) -> Result<OpenedAudioStream, SourceError> {
-        let bytes = self
-            .client
-            .get(&track.identifier)
-            .send()
-            .await
-            .map_err(|e| SourceError::Http(e.to_string()))?
-            .bytes()
-            .await
-            .map_err(|e| SourceError::Http(e.to_string()))?;
+        let source =
+            HttpRangeSource::open(self.client.clone(), track.identifier.clone(), Vec::new())
+                .await?;
 
         Ok(OpenedAudioStream {
-            source: Box::new(Cursor::new(bytes.to_vec())),
+            source: Box::new(source),
             hint_ext: Some("mp3".into()),
             url: Some(track.identifier.clone()),
             headers: Vec::new(),

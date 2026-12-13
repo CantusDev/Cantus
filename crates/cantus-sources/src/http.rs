@@ -1,3 +1,4 @@
+use crate::http_range::HttpRangeSource;
 use crate::registry::{OpenedAudioStream, SourceError, SourceManager};
 use async_trait::async_trait;
 use cantus_protocol::{
@@ -5,7 +6,6 @@ use cantus_protocol::{
     track_codec::TRACK_INFO_VERSION,
 };
 use reqwest::Client;
-use std::io::Cursor;
 use url::Url;
 
 pub struct HttpAudioSourceManager {
@@ -204,28 +204,12 @@ impl SourceManager for HttpAudioSourceManager {
         track: &DecodedTrackData,
     ) -> Result<OpenedAudioStream, SourceError> {
         let url = track.uri.as_deref().unwrap_or(&track.identifier);
-        let resp = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| SourceError::Http(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(SourceError::Http(format!("HTTP {}", resp.status())));
-        }
-        let ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let hint_ext = Self::guess_ext(url, ct.as_deref());
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| SourceError::Http(e.to_string()))?;
+        let source =
+            HttpRangeSource::open(self.client.clone(), url.to_string(), Vec::new()).await?;
+        let hint_ext = Self::guess_ext(url, source.content_type().as_deref());
 
         Ok(OpenedAudioStream {
-            source: Box::new(Cursor::new(bytes.to_vec())),
+            source: Box::new(source),
             hint_ext,
             url: Some(url.to_string()),
             headers: Vec::new(),

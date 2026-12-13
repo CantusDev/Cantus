@@ -11,7 +11,7 @@ use cantus_protocol::VoiceState;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,7 +19,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub struct VoiceConnection {
     guild_id: String,
@@ -95,34 +95,86 @@ impl Drop for VoiceConnection {
     }
 }
 
+const DISCOVERY_ATTEMPTS: u32 = 10;
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
+
+fn udp_endpoints(ip: &str, port: u16) -> Result<(SocketAddr, SocketAddr), String> {
+    let ip: IpAddr = ip
+        .parse()
+        .map_err(|_| format!("voice UDP address is not an IP: {ip}"))?;
+    let remote = SocketAddr::new(ip, port);
+    let bind = match ip {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+    };
+    Ok((remote, bind))
+}
+
+async fn discover_udp_address(
+    guild_id: &str,
+    sock: &UdpSocket,
+    ssrc: u32,
+) -> Result<(String, u16), String> {
+    let packet = build_ip_discovery_packet(ssrc);
+    let mut response = [0u8; 74];
+    for attempt in 1..=DISCOVERY_ATTEMPTS {
+        sock.send(&packet)
+            .await
+            .map_err(|e| format!("voice UDP discovery send failed: {e}"))?;
+        match tokio::time::timeout(DISCOVERY_INTERVAL, sock.recv(&mut response)).await {
+            Ok(Ok(n)) => {
+                if let Some((ip, port)) = parse_ip_discovery_response(&response[..n]) {
+                    debug!(
+                        guild_id = %guild_id,
+                        attempt,
+                        ext_ip = %ip,
+                        ext_port = port,
+                        "voice UDP IP discovered"
+                    );
+                    return Ok((ip, port));
+                }
+                debug!(
+                    guild_id = %guild_id,
+                    attempt,
+                    bytes = n,
+                    "ignoring unexpected UDP packet during voice IP discovery"
+                );
+            }
+            Ok(Err(e)) => return Err(format!("voice UDP discovery receive failed: {e}")),
+            Err(_) => debug!(
+                guild_id = %guild_id,
+                attempt, "voice UDP IP discovery timed out, retrying"
+            ),
+        }
+    }
+    Err(format!(
+        "voice UDP IP discovery failed after {DISCOVERY_ATTEMPTS} attempts"
+    ))
+}
+
 async fn handle_ready_op(
     guild_id: &str,
     ready: ReadyData,
     out_tx: &mpsc::UnboundedSender<WsMessage>,
-) -> Option<(u32, EncryptionMode, Arc<UdpSocket>)> {
-    let mode = match EncryptionMode::negotiate(&ready.modes) {
-        Ok(m) => m,
-        Err(e) => {
-            warn!(guild_id = %guild_id, error = %e, "unsupported voice modes");
-            return None;
-        }
-    };
+) -> Result<(u32, EncryptionMode, Arc<UdpSocket>), String> {
+    debug!(
+        guild_id = %guild_id,
+        ip = %ready.ip,
+        port = ready.port,
+        modes = ?ready.modes,
+        "voice ready received"
+    );
+    let mode = EncryptionMode::negotiate(&ready.modes)
+        .map_err(|e| format!("unsupported voice modes: {e}"))?;
 
-    let remote: SocketAddr = format!("{}:{}", ready.ip, ready.port).parse().ok()?;
-    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    sock.connect(remote).await.ok()?;
-    let disc = build_ip_discovery_packet(ready.ssrc);
-    sock.send(&disc).await.ok()?;
-    let mut resp = [0u8; 74];
-    let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut resp))
+    let (remote, bind) = udp_endpoints(&ready.ip, ready.port)?;
+    let sock = UdpSocket::bind(bind)
         .await
-        .ok()?
-        .ok()?;
-    let Some((ext_ip, ext_port)) = parse_ip_discovery_response(&resp[..n]) else {
-        warn!(guild_id = %guild_id, "failed to parse UDP IP discovery response");
-        return None;
-    };
-    info!(guild_id = %guild_id, ext_ip = %ext_ip, ext_port, mode = mode.as_str(), "voice UDP IP discovered");
+        .map_err(|e| format!("voice UDP bind {bind} failed: {e}"))?;
+    sock.connect(remote)
+        .await
+        .map_err(|e| format!("voice UDP connect {remote} failed: {e}"))?;
+    let (ext_ip, ext_port) = discover_udp_address(guild_id, &sock, ready.ssrc).await?;
 
     let sock = Arc::new(sock);
     let b = SystemTime::now()
@@ -147,6 +199,8 @@ async fn handle_ready_op(
         b[1],
         b[0],
     );
+    let backend = json!({ "op": 16, "d": {} });
+    let _ = out_tx.send(WsMessage::Text(backend.to_string().into()));
     let select = json!({
         "op": 1,
         "d": {
@@ -168,7 +222,7 @@ async fn handle_ready_op(
             "mode": mode.as_str()
         }
     });
-    info!(guild_id = %guild_id, mode = mode.as_str(), "sending OP 1 SelectProtocol");
+    debug!(guild_id = %guild_id, mode = mode.as_str(), "sending OP 1 SelectProtocol");
     let _ = out_tx.send(WsMessage::Text(select.to_string().into()));
 
     let video = json!({
@@ -180,7 +234,7 @@ async fn handle_ready_op(
         }
     });
     let _ = out_tx.send(WsMessage::Text(video.to_string().into()));
-    Some((ready.ssrc, mode, sock))
+    Ok((ready.ssrc, mode, sock))
 }
 
 struct VoiceSessionCtx<'a> {
@@ -191,6 +245,7 @@ struct VoiceSessionCtx<'a> {
     connected: &'a AtomicBool,
     speaking_active: &'a Arc<AtomicBool>,
     out_tx: &'a mpsc::UnboundedSender<WsMessage>,
+    events_tx: &'a mpsc::UnboundedSender<VoiceEvent>,
     shutdown_rx: &'a watch::Receiver<bool>,
 }
 
@@ -211,7 +266,12 @@ fn handle_session_description_op(
         return false;
     };
     let dave_ver = sd.dave_protocol_version.unwrap_or(0);
-    ctx.connected.store(true, Ordering::Relaxed);
+    if !ctx.connected.swap(true, Ordering::Relaxed) {
+        let _ = ctx.events_tx.send(VoiceEvent::Ready {
+            session_id: ctx.session_id.to_string(),
+            guild_id: ctx.guild_id.to_string(),
+        });
+    }
     info!(guild_id = %ctx.guild_id, mode = mode.as_str(), dave_version = dave_ver, ssrc = ready_ssrc, "voice connection ready");
 
     let outgoing = ctx.dave.lock().on_session_description(dave_ver);
@@ -306,7 +366,7 @@ async fn connect_and_identify(
         .unwrap_or(&voice_state.endpoint);
     let host = host.strip_suffix(":80").unwrap_or(host);
     let url = format!("wss://{host}/?v=8");
-    info!(guild_id = %guild_id, url = %url, "connecting to Discord voice websocket");
+    debug!(guild_id = %guild_id, url = %url, "connecting to Discord voice websocket");
 
     let (mut ws_stream, _) = match connect_async(&url).await {
         Ok(res) => res,
@@ -375,16 +435,21 @@ async fn handle_text_payload(
             }
         }
         2 => {
-            let Ok(ready) = serde_json::from_value::<ReadyData>(payload.d) else {
-                return true;
-            };
-            let Some((ssrc, mode, sock)) = handle_ready_op(ctx.guild_id, ready, ctx.out_tx).await
-            else {
+            let Ok(ready) = serde_json::from_value::<ReadyData>(payload.d.clone()) else {
+                warn!(guild_id = %ctx.guild_id, payload = %payload.d, "failed to parse voice OP 2 Ready");
                 return false;
             };
-            st.ready_ssrc = ssrc;
-            st.negotiated_mode = Some(mode);
-            st.udp_socket = Some(sock);
+            match handle_ready_op(ctx.guild_id, ready, ctx.out_tx).await {
+                Ok((ssrc, mode, sock)) => {
+                    st.ready_ssrc = ssrc;
+                    st.negotiated_mode = Some(mode);
+                    st.udp_socket = Some(sock);
+                }
+                Err(error) => {
+                    warn!(guild_id = %ctx.guild_id, %error, "voice UDP setup failed");
+                    return false;
+                }
+            }
         }
         4 => {
             let sd = match serde_json::from_value::<SessionDescriptionData>(payload.d.clone()) {
@@ -424,7 +489,7 @@ async fn handle_text_payload(
             handle_dave_json_op(ctx.dave, ctx.out_tx, payload.op, &payload.d);
         }
         _ => {
-            info!(guild_id = %ctx.guild_id, op = payload.op, "received voice gateway op");
+            debug!(guild_id = %ctx.guild_id, op = payload.op, "received voice gateway op");
         }
     }
     true
@@ -441,7 +506,7 @@ async fn handle_ws_msg(
         Ok(WsMessage::Text(txt)) => handle_text_payload(ctx, ping_ms, st, &txt).await,
         Ok(WsMessage::Binary(bin)) => {
             if bin.len() >= 3 {
-                info!(guild_id = %ctx.guild_id, op = bin[2], len = bin.len(), "voice binary DAVE frame");
+                debug!(guild_id = %ctx.guild_id, op = bin[2], len = bin.len(), "voice binary DAVE frame");
             }
             let outgoing = ctx.dave.lock().on_binary_frame(&bin);
             send_dave_outgoing(ctx.out_tx, outgoing);
@@ -475,6 +540,17 @@ async fn handle_ws_msg(
     }
 }
 
+async fn run_ws_writer(
+    mut ws_tx: futures_util::stream::SplitSink<VoiceWsStream, WsMessage>,
+    mut out_rx: mpsc::UnboundedReceiver<WsMessage>,
+) {
+    while let Some(msg) = out_rx.recv().await {
+        if ws_tx.send(msg).await.is_err() {
+            break;
+        }
+    }
+}
+
 struct VoiceSessionConfig {
     session_id: String,
     guild_id: String,
@@ -500,7 +576,7 @@ async fn run_voice_session(config: VoiceSessionConfig) {
     else {
         return;
     };
-    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let (ws_tx, mut ws_rx) = ws_stream.split();
 
     let uid_num = config.user_id.parse::<u64>().unwrap_or(0);
     let cid_num = config
@@ -512,14 +588,8 @@ async fn run_voice_session(config: VoiceSessionConfig) {
     let dave = Arc::new(Mutex::new(DaveManager::new(uid_num, cid_num)));
     let speaking_active = Arc::new(AtomicBool::new(false));
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<WsMessage>();
+    let writer_task = tokio::spawn(run_ws_writer(ws_tx, out_rx));
 
     let mut hb_timer = tokio::time::interval(Duration::from_secs(30));
     hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -579,6 +649,7 @@ async fn run_voice_session(config: VoiceSessionConfig) {
                     connected: &config.connected,
                     speaking_active: &speaking_active,
                     out_tx: &out_tx,
+                    events_tx: &config.events_tx,
                     shutdown_rx: &shutdown_rx,
                 };
                 if !handle_ws_msg(&ctx, &config.events_tx, &config.ping_ms, &mut st, msg).await {
@@ -602,5 +673,33 @@ fn send_dave_outgoing(out_tx: &mpsc::UnboundedSender<WsMessage>, items: Vec<Dave
             DaveOutgoing::Json(j) => WsMessage::Text(j.into()),
         };
         let _ = out_tx.send(msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::udp_endpoints;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn udp_endpoints_ipv4() {
+        let (remote, bind) = udp_endpoints("203.0.113.7", 50000).unwrap();
+        assert_eq!(remote, SocketAddr::from(([203, 0, 113, 7], 50000)));
+        assert_eq!(bind, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
+    }
+
+    #[test]
+    fn udp_endpoints_ipv6() {
+        let (remote, bind) = udp_endpoints("2001:db8::5", 50000).unwrap();
+        assert_eq!(
+            remote,
+            SocketAddr::new(IpAddr::V6("2001:db8::5".parse().unwrap()), 50000)
+        );
+        assert_eq!(bind, SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+    }
+
+    #[test]
+    fn udp_endpoints_rejects_hostname() {
+        assert!(udp_endpoints("voice.example.com", 50000).is_err());
     }
 }

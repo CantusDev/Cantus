@@ -8,19 +8,131 @@ Ideal for **source managers**, **search providers**, and **custom REST endpoints
 
 ```toml
 name = "my-source-plugin"
+manifest_version = 1
 version = "0.1.0"
 author = "You"
 description = "Custom audio source plugin"
-capabilities = ["source"]
 
 [runtime]
 kind = "ipc_process"
 command = ["bun", "run", "index.ts"]
 ```
 
-- **`handshake`** — receives `params.config` from `[plugins.<name>]` in `cantus.toml`, returns `{ "name", "version", "source_names": [...] }`
-- **`load_item`** — receives `params.identifier`, returns a Lavalink v4 `LoadResult` (`track`, `playlist`, `search`, `empty`, `error`); `track.encoded` may be `""` (Cantus encodes it automatically)
-- **`open_stream`** — receives `params.identifier` / `params.uri`, returns `{ "url", "hint_ext", "headers"? }`
+`kind = "ipc_stdio"` is not accepted. There is one runtime kind for stdio plugins: `ipc_process`.
+
+### Protocol
+
+There is exactly one protocol version: `1`. A plugin that declares any other version, or omits it, is rejected at handshake with a log line naming both values.
+
+Every message is one JSON object per line on `stdin`/`stdout`. Cantus sends:
+
+```json
+{ "id": 7, "method": "load_item", "params": { "identifier": "..." }, "timeoutMs": 30000 }
+```
+
+Reply with the same `id`:
+
+```json
+{ "id": 7, "result": null }
+{ "id": 7, "error": { "code": "not_found", "message": "no such track" } }
+```
+
+- `id` is required on every response. There is no FIFO fallback; a response without an id is a protocol violation and is logged.
+- `timeoutMs` is advisory. Cantus enforces its own timeout and sends `{ "method": "cancel", "params": { "id": 7 } }` on expiry. A late reply with a cancelled id is ignored silently.
+- `ping` is required. It is used as the health check.
+- `handshake` receives `params.protocol` and `params.config` (`[plugins.<name>]` from `cantus.toml`) and returns:
+
+```json
+{
+  "name": "my-source-plugin",
+  "version": "0.1.0",
+  "source_names": ["my-source"],
+  "roles": [],
+  "protocol": 1,
+  "capabilities": { "routeplanner": true, "http_proxy": false, "mirrors": false },
+  "limits": { "max_inflight": 32, "max_response_bytes": 8388608 }
+}
+```
+
+`limits.max_inflight` caps concurrent requests (default `1`) and `limits.max_response_bytes` caps a single response (default 8 MiB). Unknown capability keys are warned about and ignored. `roles` is optional; `["service"]` registers the plugin with the host broker.
+
+### Services
+
+A plugin with `roles: ["service"]` exposes methods to other plugins instead of a source. A caller sends a notification with its own id:
+
+```json
+{ "id": "p:1", "method": "call_service", "params": { "service": "cantus-js-utils", "method": "js.eval", "params": { "code": "1+1" }, "timeoutMs": 5000 } }
+```
+
+The host replies with the same id and `result` or `error`. Provider methods are namespaced by the provider (for example `js.*`). Broker depth is one: a service plugin cannot call another service. The host may reject a call with `service_unknown`, `service_unavailable`, `service_denied`, `service_busy`, `service_depth`, `service_timeout`, `service_request_too_large`, or `service_invalid_request`.
+
+Caller access is per provider:
+
+```toml
+[plugins.cantus-js-utils.host]
+allowCallers = ["*"]          # default: every plugin
+maxRequestBytes = 8388608     # default: 8 MiB
+```
+
+### Stream egress policy
+
+The node fetches URLs returned by `open_stream`. A plugin can be limited to an explicit host set; deny entries win and the policy is checked before any request is made:
+
+```toml
+[plugins.cantus-yt.host]
+allowStreamHosts = ["*"]                 # default: every HTTP(S) host
+denyStreamHosts = ["localhost", "*.internal"]
+```
+
+`*.example.com` matches subdomains only. Non-HTTP(S) URLs are rejected. The check covers the URL returned by the plugin; HLS playlists and HTTP redirects can still reference other hosts. Wasm plugins currently run with the default policy.
+
+### Errors
+
+Every error is `{ "code", "message" }`. The known codes are `invalid_request`, `unknown_method`, `unsupported`, `not_found`, `cancelled`, `internal`, and `source_error`.
+
+### Source methods
+
+- **`load_item`** — receives `params.identifier`, returns a Lavalink v4 `LoadResult` (`track`, `playlist`, `search`, `empty`, `error`); `track.encoded` may be `""` (Cantus encodes it automatically).
+- **`open_stream`** — receives `params.identifier` / `params.uri`, returns `{ "url", "hint_ext", "headers"? }`. `is_hls` and `bytes_base64` are also supported. Plugins that only resolve metadata can return `{ "mirror": ["query", ...] }` and Cantus searches those queries through the registered mirror sources.
+- **`load_lyrics`** — optional; return `null` when the source has no lyrics.
+
+### Route planner
+
+When the node has a route planner and the plugin advertises `capabilities.routeplanner`, Cantus injects `params.routePlannerAddress` into `load_item`, `open_stream`, and `load_lyrics`. The plugin must bind its outbound HTTP client to that address and echo the actual address as `local_address` in the response. Cantus logs a warning on a mismatch and binds its own media fetch to the same address.
+
+Plugins without the capability keep working with a one-time warning, unless `strictPluginRoutePlanner = true` is set in `[cantus.server.ratelimit]`, in which case the call fails instead.
+
+### Logging contract
+
+- `stdout` is protocol-only. Non-JSON output is still forwarded to the main log as a warning, never discarded.
+- Write human logs to `stderr`. Cantus parses `TRACE`/`DEBUG`/`INFO`/`WARN`/`ERROR` prefixes, JSON logs (`{"level","message"}`), logfmt (`level=...`), panic/stack-trace continuation lines, and strips ANSI colors.
+- Structured logs can also be sent on `stdout` without blocking RPC:
+
+```json
+{ "method": "log", "params": { "level": "warn", "message": "rate limited" } }
+```
+
+- Every line is forwarded to the main Cantus log at target `cantus::plugin` with the plugin name and PID, and a raw timestamped copy is appended to `logs/plugins/<name>.log`.
+- Plugin log verbosity defaults to `trace`; set `pluginLevel` in `[logging]` or `plugin` / `"cantus::plugin"` in `[logging.level]` to change it. Plugin tables under `[plugins.<name>]` carry functional configuration only, never logging levels.
+
+### Diagnostics
+
+- `GET /v4/plugins/status` returns protocol, PID, state, log path, restarts, RPC errors, last error, and route planner capability per plugin. `GET /v4/plugins/<name>/logs` returns the last 200 captured lines.
+- Prometheus exposes `cantus_plugin_up`, `cantus_plugin_restarts_total`, and `cantus_plugin_rpc_errors_total`.
+- A plugin that exits or stops answering `ping` is restarted with exponential backoff. After five failed attempts it is quarantined and reported in the status endpoint and metrics.
+
+### Conformance suite
+
+`cantus-plugin-conformance` runs an executable spec against any IPC plugin command. It checks the handshake, protocol version, typed capabilities, limits, error shape, `ping`, unknown-method errors, `load_item`, `open_stream`, optional methods, concurrent request IDs, cancellation, clean stdout, process health, and stderr capture.
+
+```bash
+cargo run -p cantus-plugin-conformance -- ./my-plugin
+cargo run -p cantus-plugin-conformance -- --json --timeout-secs 5 -- python3 plugin.py
+```
+
+Exit code `0` means no failures. Add the command to CI so a plugin cannot regress silently.
+
+The repository also ships `scripts/livetest.sh`, which boots a real Cantus node with a mock plugin and verifies the status endpoint, log capture, HTTP proxy, metrics, raw log file, and the conformance suite end to end.
 
 ## 2. In-Process C ABI DSP (`dsp_cdylib`)
 
@@ -36,3 +148,7 @@ version = "0.1.0"
 kind = "dsp_cdylib"
 library = "libmy_dsp.so"
 ```
+
+## 3. WebAssembly (`wasm`)
+
+Wasm plugins use the same JSON-RPC methods as IPC plugins and can import `env.log(level, ptr, len)` (0 trace, 1 debug, 2 info, 3 warn, 4 error) to write to the main log. They can only perform HTTP through the host `env.http_request` import, so host-mediated media fetch is bound to the route planner address, but the guest's own sockets cannot be.

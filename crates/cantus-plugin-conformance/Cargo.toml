@@ -1,0 +1,19 @@
+[package]
+name = "cantus-plugin-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "cantus_plugin_conformance"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cantus-plugin-conformance"
+path = "src/main.rs"
+
+[dependencies]
+cantus-protocol = { path = "../cantus-protocol" }
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

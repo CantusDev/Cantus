@@ -9,8 +9,8 @@ pub struct PluginManifest {
     pub author: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
+    #[serde(default = "default_manifest_version")]
+    pub manifest_version: u32,
     pub runtime: PluginRuntime,
     #[serde(default)]
     pub env: HashMap<String, String>,
@@ -31,4 +31,50 @@ pub enum PluginRuntime {
     Wasm { module: String },
     /// Embedded script plugin (`.rhai` / `.lua` / `.js`).
     Script { entry: String },
+}
+
+const fn default_manifest_version() -> u32 {
+    1
+}
+
+/// Manifest schema version accepted by this build.
+pub const MANIFEST_VERSION: u32 = 1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(kind: &str) -> PluginManifest {
+        serde_json::from_value(serde_json::json!({
+            "name": "p",
+            "version": "1",
+            "runtime": { "kind": kind, "command": ["run"] },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn ipc_process_parses() {
+        assert!(matches!(
+            parse("ipc_process").runtime,
+            PluginRuntime::IpcProcess { .. }
+        ));
+    }
+
+    #[test]
+    fn legacy_stdio_alias_is_rejected() {
+        assert!(
+            serde_json::from_value::<PluginManifest>(serde_json::json!({
+                "name": "p",
+                "version": "1",
+                "runtime": { "kind": "ipc_stdio", "command": ["run"] },
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn manifest_version_defaults_to_one() {
+        assert_eq!(parse("ipc_process").manifest_version, 1);
+    }
 }

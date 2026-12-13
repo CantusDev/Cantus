@@ -1,22 +1,53 @@
-# Cantus Configuration (TOML)
-# Rename this file to `cantus.toml` and adjust as needed.
+# Cantus configuration (TOML)
+# Copy to `cantus.toml` and adjust. Every key shown is optional unless marked
+# required. Unknown keys are ignored silently, so a typo fails quietly: compare
+# against this file when a setting seems to do nothing.
+
+# ── HTTP server ──────────────────────────────────────────────────────────────
 
 [server]
 port = 2333
 address = "0.0.0.0"
 
+# ── Node ─────────────────────────────────────────────────────────────────────
+# `[lavalink.server]` is accepted as an alias of `[cantus.server]`, so a
+# Lavalink config mostly drops in unchanged.
+
 [cantus.server]
+# Required by REST and WebSocket clients. Change this.
 password = "youshallnotpass"
+# Seconds between `playerUpdate` messages.
 playerUpdateInterval = 5
+# A track that produces no audio for this long emits `TrackStuckEvent`.
 trackStuckThresholdMs = 10000
+# Opus encoder complexity, 0-10.
+opusEncodingQuality = 10
+# Memory figure reported in /v4/stats, analogous to Lavalink's -Xmx heap cap.
+# Accepts "512MB", "2GiB", or raw bytes. Without it, `used` is RSS and
+# `allocated` is host RAM; with it, `allocated`/`reservable` become the budget.
+# memoryBudget = "512MB"
+
+# Built-in SoundCloud search behaviour.
+soundcloudSearchEnabled = true
+soundcloudFilterOutPreviewTracks = false
+
+# ── Built-in sources ─────────────────────────────────────────────────────────
+# Plugins register their own sources; these are compiled into the node.
 
 [cantus.server.sources]
 http = true
 local = false
 soundcloud = true
 bandcamp = true
+twitch = true
+vimeo = true
+# Lavalink names this `nico`; `niconico` is accepted too and wins if both are
+# set. YouTube is provided by `cantus-yt`, not built in.
+nico = false
 
-# Enable or disable specific audio filters (true = enabled, false = disabled)
+# ── Audio filters ────────────────────────────────────────────────────────────
+# `false` rejects that filter in `PATCH /v4/players/{id}`.
+
 [cantus.server.filters]
 volume = true
 equalizer = true
@@ -29,17 +60,97 @@ rotation = true
 channelMix = true
 lowPass = true
 
-# Advanced: IP RoutePlanner / RateLimit configuration (uncomment to enable)
+# ── Route planner (commented) ────────────────────────────────────────────────
+# Rotates outbound addresses across `ipBlocks`. Only plugin fetches honour the
+# planner today; built-in sources connect directly.
+
 # [cantus.server.ratelimit]
 # ipBlocks = ["2001:db8::/32"]
 # excludedIps = []
 # strategy = "RotatingNanoSwitch" # Rotating | NanoSwitch | RotatingNanoSwitch | LoadBalance
 # retryLimit = -1
+# Fail plugin calls instead of warning when a plugin does not advertise the
+# route planner capability.
+# strictPluginRoutePlanner = false
+
+# ── HTTP proxy for the `http` source (commented) ─────────────────────────────
+
+# [cantus.server.httpConfig]
+# proxyHost = "localhost"
+# proxyPort = 3128
+# proxyUser = ""
+# proxyPassword = ""
+
+# ── Outbound HTTP timeouts ───────────────────────────────────────────────────
+# Applies to built-in sources; plugins use their own HTTP clients.
+
+[timeouts]
+connectTimeoutMs = 10000
+# socketTimeoutMs = 30000
+
+# ── Logging ──────────────────────────────────────────────────────────────────
+# `root` accepts trace/debug/info/warn/error. Per-module targets go under
+# `[logging.level]`. `RUST_LOG` overrides the whole filter when set.
+# Plugins always log with real levels; these keys only filter them.
+
+[logging]
+# Default level for the `cantus::plugin` target.
+pluginLevel = "trace"
+
+[logging.level]
+root = "info"
+# plugin = "debug" # alias of `cantus::plugin`
+# cantus = "debug"
+# cantus_audio = "debug"
+# cantus_voice = "debug"
+# cantus_sources = "debug"
+# cantus_plugin_host = "debug"
+# The HTTP/probe/MP4/MLS internals below are kept at `warn`/`info` unless set explicitly.
+# tower_http = "warn"
+# reqwest = "warn"
+# hyper_util = "warn"
+# rustls_platform_verifier = "warn"
+# symphonia_core = "warn"
+# symphonia_format_mkv = "warn"
+# symphonia_bundle_mp3 = "warn"
+# openmls = "info"
+
+# ── Metrics ──────────────────────────────────────────────────────────────────
 
 [metrics.prometheus]
 enabled = false
 endpoint = "/metrics"
 
-# Plugins live in `plugins/<name>/` with a `plugin.toml` manifest.
-# For YouTube support, install the `cantus-yt` plugin from:
+# ── Plugins ──────────────────────────────────────────────────────────────────
+# Plugins live under `plugins/` and are auto-detected at startup. Each table is
+# passed verbatim to that plugin during handshake; the node does not read it.
+# Log verbosity is not per plugin (see `[logging]`).
+
+# `cantus-src`: metadata-only sources fall back to a search. This list replaces
+# the plugin defaults; order is priority. `%QUERY%` is "title artist" and
+# `%ISRC%` the track ISRC.
+# [plugins.cantus-src]
+# providers = ["ytmsearch:%QUERY%", "ytsearch:%QUERY%", "scsearch:%QUERY%"]
+
+# `cantus-yt`: client order matters, the first client that resolves wins.
+# [plugins.cantus-yt]
+# clients = ["MUSIC", "ANDROID_VR", "TVHTML5_SIMPLY"]
+# allowSearch = true
+# allowDirectVideoIds = true
+# allowDirectPlaylistIds = true
+
+# Service plugins expose methods to other plugins through the host broker.
+# [plugins.cantus-js-utils.host]
+# allowCallers = ["*"] # default: every plugin
+# maxRequestBytes = 8388608 # default: 8 MiB
+
+# Restrict which hosts a source plugin may ask the node to fetch.
+# `*.example.com` matches subdomains only; deny wins over allow.
+# [plugins.cantus-yt.host]
+# allowStreamHosts = ["*"]
+# denyStreamHosts = ["localhost", "*.internal"]
+
+# Install from:
 #   https://github.com/CantusDev/cantus-yt
+#   https://github.com/CantusDev/cantus-src
+#   https://github.com/CantusDev/cantus-js-utils

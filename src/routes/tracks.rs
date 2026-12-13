@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use cantus_protocol::{DecodedTrackData, LoadResult, SearchType, Track, TrackInfo};
 use serde::Deserialize;
 use std::sync::Arc;
-use tracing::info;
+use tracing::debug;
 
 #[derive(Deserialize)]
 pub(super) struct LoadTracksQuery {
@@ -19,7 +19,26 @@ pub(super) async fn load_tracks(
     Query(q): Query<LoadTracksQuery>,
 ) -> Json<LoadResult> {
     let res = state.sources.load_item(&q.identifier).await;
-    info!(identifier = %q.identifier, "loadtracks request completed");
+    let source = match &res {
+        LoadResult::Track(t) => t.info.source_name.clone(),
+        LoadResult::Playlist(pl) => pl
+            .tracks
+            .first()
+            .map_or_else(String::new, |t| t.info.source_name.clone()),
+        LoadResult::Search(list) => list
+            .first()
+            .map_or_else(String::new, |t| t.info.source_name.clone()),
+        LoadResult::Empty(_) | LoadResult::Error(_) => String::new(),
+    };
+    let result_type = match &res {
+        LoadResult::Track(_) => "track",
+        LoadResult::Playlist(_) => "playlist",
+        LoadResult::Search(_) => "search",
+        LoadResult::Empty(_) => "empty",
+        LoadResult::Error(_) => "error",
+    };
+    state.record_load_result(&source, result_type);
+    debug!(identifier = %q.identifier, "loadtracks request completed");
     Json(res)
 }
 
@@ -44,7 +63,7 @@ pub(super) async fn load_search(
 
     match state.sources.load_search(&q.query, &types).await {
         Ok(Some(res)) => {
-            info!(query = %q.query, "loadsearch request completed");
+            debug!(query = %q.query, "loadsearch request completed");
             Ok((StatusCode::OK, Json(res)).into_response())
         }
         Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
@@ -133,7 +152,33 @@ pub(super) async fn get_player_lyrics(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LyricsSubscribeQuery {
+    #[serde(default)]
+    skip_track_source: bool,
+}
+
 pub(super) async fn subscribe_lyrics(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, guild_id)): Path<(String, String)>,
+    Query(q): Query<LyricsSubscribeQuery>,
+) -> Result<StatusCode, ApiError> {
+    let path = format!("/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe");
+    let sessions = state.sessions.read();
+    let session = sessions
+        .get(&session_id)
+        .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found", &path))?;
+    let has_player = session.lock().players.contains_key(&guild_id);
+    drop(sessions);
+    if !has_player {
+        return Err(json_error(StatusCode::NOT_FOUND, "Player not found", &path));
+    }
+    crate::lyrics::subscribe(&state, &session_id, &guild_id, q.skip_track_source);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn unsubscribe_lyrics(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
@@ -147,26 +192,30 @@ pub(super) async fn subscribe_lyrics(
     if !has_player {
         return Err(json_error(StatusCode::NOT_FOUND, "Player not found", &path));
     }
+    crate::lyrics::unsubscribe(&state, &session_id, &guild_id);
     Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) async fn unsubscribe_lyrics(
-    State(state): State<Arc<AppState>>,
-    Path((session_id, guild_id)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    subscribe_lyrics(State(state), Path((session_id, guild_id))).await
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct DecodeTrackQuery {
-    encoded_track: String,
+    #[serde(default)]
+    encoded_track: Option<String>,
+    #[serde(default)]
+    track: Option<String>,
 }
 
 pub(super) async fn decode_track(
     Query(q): Query<DecodeTrackQuery>,
 ) -> Result<Json<Track>, ApiError> {
-    decode_to_protocol_track(&q.encoded_track)
+    let Some(encoded) = q.encoded_track.or(q.track) else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "No track to decode provided.",
+            "/v4/decodetrack",
+        ));
+    };
+    decode_to_protocol_track(&encoded)
         .map(Json)
         .map_err(|e| json_error(StatusCode::BAD_REQUEST, &e, "/v4/decodetrack"))
 }
@@ -174,6 +223,13 @@ pub(super) async fn decode_track(
 pub(super) async fn decode_tracks(
     Json(encoded_list): Json<Vec<String>>,
 ) -> Result<Json<Vec<Track>>, ApiError> {
+    if encoded_list.is_empty() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "No tracks to decode provided.",
+            "/v4/decodetracks",
+        ));
+    }
     let mut out = Vec::with_capacity(encoded_list.len());
     for enc in &encoded_list {
         match decode_to_protocol_track(enc) {

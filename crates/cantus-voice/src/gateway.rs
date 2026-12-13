@@ -3,6 +3,10 @@ use serde_json::Value;
 
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
+    Ready {
+        session_id: String,
+        guild_id: String,
+    },
     WebSocketClosed {
         session_id: String,
         guild_id: String,

@@ -1,0 +1,346 @@
+use cantus_plugin_host::{Broker, IpcPluginHandle, IpcSourceManager, ServicePolicy};
+use cantus_sources::{PlannerStrategy, RoutePlanner, RoutePlannerConfig, SourceManager};
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+
+fn python_available() -> bool {
+    std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn write_script(name: &str, body: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("cantus-ipc-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+const TEST_PLUGIN: &str = r#"
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "handshake":
+        send({"id": rid, "result": {
+            "name": "mock-plugin", "version": "1.0.0", "source_names": ["mock"],
+            "protocol": 1,
+            "capabilities": {"routeplanner": True},
+            "limits": {"max_inflight": 4},
+        }})
+    elif method == "ping":
+        send({"id": rid, "result": "pong"})
+    elif method == "load_item":
+        send({"id": rid, "result": None})
+    elif method == "log_test":
+        print("WARN hello from mock", file=sys.stderr, flush=True)
+        send({"id": rid, "result": True})
+    else:
+        send({"id": rid, "error": {"code": "unknown_method", "message": "unknown method"}})
+"#;
+
+const NO_CAPABILITY_PLUGIN: &str = r#"
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "handshake":
+        send({"id": rid, "result": {"name": "mock-plain", "version": "1.0.0", "source_names": [], "protocol": 1}})
+    elif method == "ping":
+        send({"id": rid, "result": "pong"})
+    else:
+        send({"id": rid, "error": {"code": "unknown_method", "message": "unknown method"}})
+"#;
+
+const NO_PROTOCOL_PLUGIN: &str = r#"
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "handshake":
+        send({"id": rid, "result": {"name": "mock-old", "version": "0.9.0", "source_names": []}})
+    else:
+        send({"id": rid, "result": "pong"})
+"#;
+
+#[tokio::test]
+async fn plugin_roundtrip_and_log_capture() {
+    if !python_available() {
+        return;
+    }
+    let script = write_script("mock_plugin.py", TEST_PLUGIN);
+    let handle = IpcPluginHandle::spawn(
+        "mock-plugin",
+        &["python3".to_string(), script.to_string_lossy().to_string()],
+        script.parent().unwrap(),
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(handle.handshake.protocol, Some(1));
+    assert!(handle.supports_route_planner());
+    assert_eq!(
+        handle.call_method("ping", json!({})).await.unwrap(),
+        json!("pong")
+    );
+    assert_eq!(
+        handle
+            .call_method("load_item", json!({"identifier": "x"}))
+            .await
+            .unwrap(),
+        json!(null)
+    );
+
+    handle.call_method("log_test", json!({})).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let tail = handle.tail();
+    assert!(
+        tail.iter().any(|line| line.contains("hello from mock")),
+        "missing captured log: {tail:?}"
+    );
+}
+
+#[tokio::test]
+async fn strict_route_planner_rejects_plugin_without_capability() {
+    if !python_available() {
+        return;
+    }
+    let script = write_script("mock_strict.py", NO_CAPABILITY_PLUGIN);
+    let handle = IpcPluginHandle::spawn(
+        "mock-strict",
+        &["python3".to_string(), script.to_string_lossy().to_string()],
+        script.parent().unwrap(),
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let planner = Arc::new(OnceLock::new());
+    assert!(
+        planner
+            .set(Arc::new(RoutePlanner::new(RoutePlannerConfig {
+                cidrs: vec!["127.0.0.1/32".parse().unwrap()],
+                exclude_ips: Vec::new(),
+                strategy: PlannerStrategy::Rotating,
+                retry_limit: -1,
+            })))
+            .is_ok()
+    );
+    let manager = IpcSourceManager::new(
+        "mock-strict".to_string(),
+        handle,
+        planner,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(OnceLock::new()),
+    );
+
+    let error = manager.load_item("x").await.unwrap_err().to_string();
+    assert!(error.contains("routeplanner"), "unexpected error: {error}");
+}
+
+#[tokio::test]
+async fn plugin_without_protocol_is_rejected() {
+    if !python_available() {
+        return;
+    }
+    let script = write_script("mock_no_protocol.py", NO_PROTOCOL_PLUGIN);
+    let result = IpcPluginHandle::spawn(
+        "mock-old",
+        &["python3".to_string(), script.to_string_lossy().to_string()],
+        script.parent().unwrap(),
+        &HashMap::new(),
+        None,
+    )
+    .await;
+
+    let error = result.err().expect("plugin should be rejected").to_string();
+    assert!(error.contains("protocol"), "unexpected error: {error}");
+}
+
+const SERVICE_PLUGIN: &str = r#"
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def relay(rid):
+    send({"id": "p:1", "method": "call_service", "params": {
+        "service": "mock-service", "method": "js.eval", "params": {"code": "self"}}})
+    reply = json.loads(sys.stdin.readline())
+    send({"id": rid, "result": reply})
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "handshake":
+        send({"id": rid, "result": {
+            "name": "mock-service", "version": "1.0.0", "source_names": [],
+            "roles": ["service"], "protocol": 1, "limits": {"max_inflight": 4},
+        }})
+    elif method == "js.eval":
+        send({"id": rid, "result": {"method": "js.eval", "params": req.get("params")}})
+    elif method == "relay":
+        relay(rid)
+    elif method == "ping":
+        send({"id": rid, "result": "pong"})
+    else:
+        send({"id": rid, "error": {"code": "unknown_method", "message": "unknown"}})
+"#;
+
+const CALLER_PLUGIN: &str = r#"
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "handshake":
+        send({"id": rid, "result": {
+            "name": "mock-caller", "version": "1.0.0", "source_names": [],
+            "protocol": 1, "limits": {"max_inflight": 4},
+        }})
+    elif method == "relay":
+        send({"id": "p:1", "method": "call_service", "params": req.get("params")})
+        reply = json.loads(sys.stdin.readline())
+        send({"id": rid, "result": reply})
+    elif method == "ping":
+        send({"id": rid, "result": "pong"})
+    else:
+        send({"id": rid, "error": {"code": "unknown_method", "message": "unknown"}})
+"#;
+
+async fn spawn_script(name: &str, script: &str, broker: &Arc<Broker>) -> Arc<IpcPluginHandle> {
+    let path = write_script(script_file(name), script);
+    IpcPluginHandle::spawn_with_broker(
+        name,
+        &["python3".to_string(), path.to_string_lossy().to_string()],
+        path.parent().unwrap(),
+        &HashMap::new(),
+        None,
+        Some(Arc::clone(broker)),
+    )
+    .await
+    .unwrap()
+}
+
+fn script_file(name: &str) -> &str {
+    match name {
+        "mock-service" => "mock_service.py",
+        "mock-caller" => "mock_caller.py",
+        _ => "mock_plugin.py",
+    }
+}
+
+#[tokio::test]
+async fn service_broker_relays_calls_between_plugins() {
+    if !python_available() {
+        return;
+    }
+    let broker = Arc::new(Broker::default());
+    let provider = spawn_script("mock-service", SERVICE_PLUGIN, &broker).await;
+    broker.register_service(
+        "mock-service".to_string(),
+        Arc::downgrade(&provider),
+        ServicePolicy::default(),
+    );
+    let caller = spawn_script("mock-caller", CALLER_PLUGIN, &broker).await;
+
+    let reply = caller
+        .call_method(
+            "relay",
+            json!({"service": "mock-service", "method": "js.eval", "params": {"code": "1+1"}}),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(reply["result"]["method"], json!("js.eval"));
+    assert_eq!(reply["result"]["params"]["code"], json!("1+1"));
+}
+
+#[tokio::test]
+async fn service_broker_enforces_allow_callers() {
+    if !python_available() {
+        return;
+    }
+    let broker = Arc::new(Broker::default());
+    let provider = spawn_script("mock-service", SERVICE_PLUGIN, &broker).await;
+    broker.register_service(
+        "mock-service".to_string(),
+        Arc::downgrade(&provider),
+        ServicePolicy {
+            allow_callers: vec!["someone-else".to_string()],
+            max_request_bytes: 1024,
+        },
+    );
+    let caller = spawn_script("mock-caller", CALLER_PLUGIN, &broker).await;
+
+    let reply = caller
+        .call_method(
+            "relay",
+            json!({"service": "mock-service", "method": "js.eval", "params": {}}),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(reply["error"]["code"], json!("service_denied"));
+}
+
+#[tokio::test]
+async fn service_plugins_cannot_call_services() {
+    if !python_available() {
+        return;
+    }
+    let broker = Arc::new(Broker::default());
+    let provider = spawn_script("mock-service", SERVICE_PLUGIN, &broker).await;
+    broker.register_service(
+        "mock-service".to_string(),
+        Arc::downgrade(&provider),
+        ServicePolicy::default(),
+    );
+
+    let reply = provider.call_method("relay", json!({})).await.unwrap();
+
+    assert_eq!(reply["error"]["code"], json!("service_depth"));
+}

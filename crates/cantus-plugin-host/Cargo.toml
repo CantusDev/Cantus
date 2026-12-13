@@ -12,7 +12,9 @@ cantus-plugin-api = { path = "../cantus-plugin-api" }
 cantus-protocol = { path = "../cantus-protocol" }
 cantus-sources = { path = "../cantus-sources" }
 libloading.workspace = true
+parking_lot.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 symphonia.workspace = true
 thiserror.workspace = true

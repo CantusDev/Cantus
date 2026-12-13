@@ -1,7 +1,8 @@
-use crate::hls::HlsMediaSource;
 use cantus_protocol::track_codec::TRACK_INFO_VERSION;
 use cantus_protocol::{DecodedTrackData, LoadResult, Track};
-use cantus_sources::{OpenedAudioStream, SourceError, SourceManagerRegistry};
+use cantus_sources::{
+    HlsMediaSource, HttpRangeSource, OpenedAudioStream, SourceError, SourceManagerRegistry,
+};
 use serde_json::Value;
 use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
@@ -42,10 +43,24 @@ pub(crate) fn ensure_load_result_encoded(result: &mut LoadResult) -> Result<(), 
     }
 }
 
+fn ensure_stream_allowed(
+    url: &str,
+    plugin: &str,
+    stream_policy: &crate::ipc_client::StreamPolicy,
+) -> Result<(), SourceError> {
+    stream_policy.denied_host(url).map_or(Ok(()), |host| {
+        Err(SourceError::Internal(format!(
+            "plugin {plugin} may not stream from {host} (see [plugins.{plugin}.host])"
+        )))
+    })
+}
+
 pub(crate) async fn fetch_audio_stream(
     http: &reqwest::Client,
     identifier: &str,
     resp: &Value,
+    plugin: &str,
+    stream_policy: &crate::ipc_client::StreamPolicy,
 ) -> Result<OpenedAudioStream, SourceError> {
     let hint_ext = resp
         .get("hint_ext")
@@ -65,10 +80,10 @@ pub(crate) async fn fetch_audio_stream(
         });
     }
 
-    let url = resp
-        .get("url")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| SourceError::Internal(format!("plugin open_stream missing url for {identifier}"))) ?;
+    let url = resp.get("url").and_then(|v| v.as_str()).ok_or_else(|| {
+        SourceError::Internal(format!("plugin open_stream missing url for {identifier}"))
+    })?;
+    ensure_stream_allowed(url, plugin, stream_policy)?;
 
     let is_hls = resp
         .get("is_hls")
@@ -105,47 +120,20 @@ pub(crate) async fn fetch_audio_stream(
         });
     }
 
-    let mut req = http.get(url);
-    for (k, val) in &headers {
-        req = req.header(k.as_str(), val.as_str());
-    }
-    let mut http_resp = req
-        .send()
+    let source = HttpRangeSource::open(http.clone(), url.to_string(), headers.clone())
         .await
-        .map_err(|e| SourceError::Http(format!("stream request failed: {e}")))?;
-    if http_resp.status() == reqwest::StatusCode::FORBIDDEN {
-        let mut retry_req = http.get(url).header(reqwest::header::RANGE, "bytes=0-");
-        if let Some(hdrs) = resp.get("headers").and_then(|v| v.as_object()) {
-            for (k, v) in hdrs {
-                if let Some(val) = v.as_str() {
-                    retry_req = retry_req.header(k.as_str(), val);
-                }
-            }
-        }
-        if let Ok(r2) = retry_req.send().await {
-            http_resp = r2;
-        }
-    }
-    if !http_resp.status().is_success() {
-        let status = http_resp.status();
-        let err_body = http_resp.text().await.unwrap_or_default();
-        let preview: String = err_body.chars().take(200).collect();
-        tracing::error!(
-            identifier = %identifier,
-            status = %status,
-            url_prefix = %url.chars().take(90).collect::<String>(),
-            body_preview = %preview,
-            "plugin stream HTTP failure"
-        );
-        return Err(SourceError::Http(format!("HTTP {status} ({preview})")));
-    }
-    let bytes = http_resp
-        .bytes()
-        .await
-        .map_err(|e| SourceError::Http(e.to_string()))?;
+        .map_err(|error| {
+            tracing::error!(
+                identifier = %identifier,
+                url_prefix = %url.chars().take(90).collect::<String>(),
+                error = %error,
+                "plugin stream HTTP failure"
+            );
+            error
+        })?;
 
     Ok(OpenedAudioStream {
-        source: Box::new(Cursor::new(bytes.to_vec())),
+        source: Box::new(source),
         hint_ext,
         url: Some(url.to_string()),
         headers,
@@ -224,6 +212,8 @@ pub(crate) async fn resolve_open_stream(
     mirror_registry: &OnceLock<Arc<SourceManagerRegistry>>,
     original: &DecodedTrackData,
     resp: &Value,
+    plugin: &str,
+    stream_policy: &crate::ipc_client::StreamPolicy,
 ) -> Result<OpenedAudioStream, SourceError> {
     if let Some(mirror_val) = resp.get("mirror") {
         let registry = mirror_registry
@@ -259,5 +249,5 @@ pub(crate) async fn resolve_open_stream(
             "no mirror provider matched track".into(),
         ));
     }
-    fetch_audio_stream(http, &original.identifier, resp).await
+    fetch_audio_stream(http, &original.identifier, resp, plugin, stream_policy).await
 }

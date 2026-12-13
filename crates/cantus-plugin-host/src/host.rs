@@ -1,13 +1,17 @@
 use crate::dsp_loader::CdylibDspFactory;
-use crate::ipc_client::{IpcPluginHandle, IpcSourceManager, PluginHostError};
+use crate::ipc_client::{
+    Broker, IpcPluginHandle, IpcSourceManager, PluginHostError, PluginRuntimeStatus, ServicePolicy,
+};
 use crate::wasm_client::{WasmPluginHandle, WasmSourceManager};
 use cantus_audio::DspPluginFactory;
+use cantus_plugin_api::manifest::MANIFEST_VERSION;
 use cantus_plugin_api::proto::{HttpRequest, HttpResponse};
 use cantus_plugin_api::{PluginManifest, PluginRuntime};
 use cantus_protocol::{Message, PluginInfo};
-use cantus_sources::SourceManagerRegistry;
+use cantus_sources::{RoutePlanner, SourceManagerRegistry};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tracing::{error, info};
 
@@ -16,13 +20,47 @@ pub struct PluginHost {
     ipc_plugins: HashMap<String, Arc<IpcPluginHandle>>,
     wasm_plugins: HashMap<String, Arc<WasmPluginHandle>>,
     mirror_registry: Arc<OnceLock<Arc<SourceManagerRegistry>>>,
+    route_planner: Arc<OnceLock<Arc<RoutePlanner>>>,
+    strict_route_planner: Arc<AtomicBool>,
     pub dsp_factories: HashMap<String, Arc<dyn DspPluginFactory>>,
     pub plugin_infos: Vec<PluginInfo>,
+    pub broker: Arc<Broker>,
 }
 
 impl PluginHost {
     pub fn set_mirror_registry(&self, registry: Arc<SourceManagerRegistry>) {
         let _ = self.mirror_registry.set(registry);
+    }
+
+    pub fn set_route_planner(&self, planner: Arc<RoutePlanner>, strict: bool) {
+        self.strict_route_planner.store(strict, Ordering::Relaxed);
+        let _ = self.route_planner.set(planner);
+    }
+
+    #[must_use]
+    pub fn status(&self) -> Vec<PluginRuntimeStatus> {
+        let mut statuses: Vec<PluginRuntimeStatus> = self
+            .ipc_plugins
+            .values()
+            .map(|plugin| plugin.status())
+            .collect();
+        statuses.extend(self.wasm_plugins.values().map(|plugin| plugin.status()));
+        statuses.sort_by(|a, b| a.name.cmp(&b.name));
+        statuses
+    }
+
+    #[must_use]
+    pub fn stderr_tail(&self, name: &str) -> Option<Vec<String>> {
+        self.ipc_plugins
+            .get(name)
+            .map(|plugin| plugin.tail())
+            .or_else(|| {
+                self.ipc_plugins
+                    .values()
+                    .find(|plugin| plugin.name == name)
+                    .map(|plugin| plugin.tail())
+            })
+            .or_else(|| self.wasm_plugins.get(name).map(|plugin| plugin.tail()))
     }
 }
 
@@ -48,9 +86,6 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn detect_compiled_runtime(path: &Path) -> Option<(String, PluginRuntime)> {
     let file_name = path.file_name()?.to_string_lossy().to_string();
-    if file_name.starts_with("cantus-js-utils") {
-        return None;
-    }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     if script_interpreter(path).is_some()
         || matches!(
@@ -90,7 +125,7 @@ fn manifest_from_runtime(name: String, runtime: PluginRuntime) -> PluginManifest
         version: "0.0.0".into(),
         author: String::new(),
         description: String::new(),
-        capabilities: Vec::new(),
+        manifest_version: MANIFEST_VERSION,
         env: HashMap::new(),
         runtime,
     }
@@ -134,12 +169,13 @@ async fn spawn_ipc_plugin(
     plugin_configs: &HashMap<String, serde_json::Value>,
 ) {
     let initial_config = lookup_plugin_config(plugin_configs, &manifest.name);
-    match IpcPluginHandle::spawn(
+    match IpcPluginHandle::spawn_with_broker(
         &manifest.name,
         command,
         workdir,
         &manifest.env,
         initial_config,
+        Some(Arc::clone(&host.broker)),
     )
     .await
     {
@@ -163,6 +199,8 @@ async fn spawn_ipc_plugin(
                 source_registry.register(Arc::new(IpcSourceManager::new(
                     src.clone(),
                     Arc::clone(&handle),
+                    Arc::clone(&host.route_planner),
+                    Arc::clone(&host.strict_route_planner),
                     Arc::clone(&host.mirror_registry),
                 )));
             }
@@ -171,6 +209,13 @@ async fn spawn_ipc_plugin(
             } else {
                 handle.handshake.name.clone()
             };
+            if handle.handshake.roles.iter().any(|role| role == "service") {
+                let policy = ServicePolicy::from_config(
+                    lookup_plugin_config(plugin_configs, &plugin_name).or(initial_config),
+                );
+                host.broker
+                    .register_service(plugin_name.clone(), Arc::downgrade(&handle), policy);
+            }
             let plugin_version = if handle.handshake.version.is_empty() {
                 manifest.version.clone()
             } else {
@@ -242,6 +287,15 @@ impl PluginHost {
             } else {
                 continue;
             };
+            if manifest.manifest_version != MANIFEST_VERSION {
+                tracing::error!(
+                    plugin = %manifest.name,
+                    declared = manifest.manifest_version,
+                    expected = MANIFEST_VERSION,
+                    "plugin manifest version is not supported"
+                );
+                continue;
+            }
             info!(plugin = %manifest.name, version = %manifest.version, "loading Cantus plugin");
             load_manifest_plugin(&mut host, source_registry, &manifest, &path, plugin_configs)
                 .await;
@@ -257,6 +311,19 @@ impl PluginHost {
         let Ok(json) = serde_json::to_string(message) else {
             return;
         };
+        for plugin in self.ipc_plugins.values() {
+            plugin.on_event(json.clone()).await;
+        }
+        for plugin in self.wasm_plugins.values() {
+            plugin.on_event(json.clone()).await;
+        }
+    }
+
+    pub async fn dispatch_json(&self, payload: &serde_json::Value) {
+        if self.ipc_plugins.is_empty() && self.wasm_plugins.is_empty() {
+            return;
+        }
+        let json = payload.to_string();
         for plugin in self.ipc_plugins.values() {
             plugin.on_event(json.clone()).await;
         }
@@ -367,6 +434,8 @@ async fn load_manifest_plugin(
                         source_registry.register(Arc::new(WasmSourceManager::new(
                             src.clone(),
                             Arc::clone(&handle),
+                            Arc::clone(&host.route_planner),
+                            Arc::clone(&host.strict_route_planner),
                             Arc::clone(&host.mirror_registry),
                         )));
                     }

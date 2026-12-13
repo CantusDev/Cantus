@@ -1,17 +1,26 @@
-use crate::ipc_client::PluginHostError;
+use crate::ipc_client::StreamPolicy;
+use crate::ipc_client::{BoundHttp, PluginHostError, PluginRuntimeStatus};
+use crate::plugin_log::{PluginLevel, PluginLogSink, raw_log_path};
 use crate::stream_resolver::{ensure_load_result_encoded, resolve_open_stream};
 use async_trait::async_trait;
+use cantus_plugin_api::PLUGIN_PROTOCOL_VERSION;
 use cantus_plugin_api::proto::{HandshakeResponse, HttpRequest, HttpResponse};
 use cantus_protocol::{DecodedTrackData, LoadResult, Message};
-use cantus_sources::{OpenedAudioStream, SourceError, SourceManager, SourceManagerRegistry};
+use cantus_sources::{
+    OpenedAudioStream, RoutePlanner, SourceError, SourceManager, SourceManagerRegistry,
+};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::net::IpAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::Mutex;
+use tokio::sync::Mutex as TokioMutex;
 use wasmi::{Caller, Engine, Instance, Linker, Module, Store};
 
 struct WasmState {
     http: reqwest::Client,
+    log: Arc<Mutex<PluginLogSink>>,
 }
 
 /// Handle to a sandboxed WebAssembly plugin using the same JSON-RPC methods as IPC plugins.
@@ -23,7 +32,8 @@ struct WasmState {
 pub struct WasmPluginHandle {
     pub name: String,
     pub handshake: HandshakeResponse,
-    runtime: Mutex<(Store<WasmState>, Instance)>,
+    runtime: TokioMutex<(Store<WasmState>, Instance)>,
+    tail: Arc<Mutex<std::collections::VecDeque<String>>>,
 }
 
 const fn pack_ptr_len(ptr: i32, len: i32) -> i64 {
@@ -102,6 +112,41 @@ fn perform_host_http(http: &reqwest::Client, req_json: &Value) -> Value {
     }
 }
 
+fn register_log_import(linker: &mut Linker<WasmState>) -> Result<(), PluginHostError> {
+    linker
+        .func_wrap(
+            "env",
+            "log",
+            |caller: Caller<'_, WasmState>, level: i32, ptr: i32, len: i32| {
+                let Some(mem) = caller
+                    .get_export("memory")
+                    .and_then(wasmi::Extern::into_memory)
+                else {
+                    return;
+                };
+                let (Ok(ptr_usize), Ok(buf_len)) = (usize::try_from(ptr), usize::try_from(len))
+                else {
+                    return;
+                };
+                let mut buf = vec![0u8; buf_len];
+                if mem.read(&caller, ptr_usize, &mut buf).is_err() {
+                    return;
+                }
+                let message = String::from_utf8_lossy(&buf);
+                let level = match level {
+                    0 => PluginLevel::Trace,
+                    1 => PluginLevel::Debug,
+                    2 => PluginLevel::Info,
+                    3 => PluginLevel::Warn,
+                    _ => PluginLevel::Error,
+                };
+                caller.data().log.lock().structured(level, &message);
+            },
+        )
+        .map_err(|e| PluginHostError::Plugin(format!("wasm linker error: {e}")))?;
+    Ok(())
+}
+
 impl WasmPluginHandle {
     /// Loads a `.wasm` plugin module and performs the initial `handshake` RPC.
     ///
@@ -114,6 +159,8 @@ impl WasmPluginHandle {
     ) -> Result<Arc<Self>, PluginHostError> {
         let bytes = tokio::fs::read(wasm_path).await?;
         let http = reqwest::Client::new();
+        let tail = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let log = Arc::new(Mutex::new(PluginLogSink::new(name, 0, Arc::clone(&tail))));
         let engine = Engine::default();
         let module = Module::new(&engine, &bytes[..])
             .map_err(|e| PluginHostError::Plugin(format!("wasm compile error: {e}")))?;
@@ -170,23 +217,31 @@ impl WasmPluginHandle {
                 },
             )
             .map_err(|e| PluginHostError::Plugin(format!("wasm linker error: {e}")))?;
+        register_log_import(&mut linker)?;
 
-        let mut store = Store::new(&engine, WasmState { http });
+        let mut store = Store::new(&engine, WasmState { http, log });
         let instance = linker
             .instantiate_and_start(&mut store, &module)
             .map_err(|e| PluginHostError::Plugin(format!("wasm instantiate error: {e}")))?;
 
         let handshake_req = json!({
             "method": "handshake",
-            "params": { "config": plugin_config.cloned().unwrap_or(Value::Null) }
+            "params": { "protocol": PLUGIN_PROTOCOL_VERSION, "config": plugin_config.cloned().unwrap_or(Value::Null) }
         });
         let resp = Self::rpc_call_inner(&mut store, instance, &handshake_req)?;
         let handshake: HandshakeResponse = serde_json::from_value(resp)?;
+        if handshake.protocol != Some(PLUGIN_PROTOCOL_VERSION) {
+            return Err(PluginHostError::Plugin(format!(
+                "wasm plugin declares protocol {:?}, expected {PLUGIN_PROTOCOL_VERSION}",
+                handshake.protocol
+            )));
+        }
 
         Ok(Arc::new(Self {
             name: name.to_string(),
             handshake,
-            runtime: Mutex::new((store, instance)),
+            runtime: TokioMutex::new((store, instance)),
+            tail,
         }))
     }
 
@@ -215,10 +270,45 @@ impl WasmPluginHandle {
             .read(&*store, resp_ptr, &mut resp_buf)
             .map_err(|e| PluginHostError::Plugin(format!("wasm memory read failed: {e}")))?;
         let val: Value = serde_json::from_slice(&resp_buf)?;
-        if let Some(err) = val.get("error").and_then(|e| e.as_str()) {
-            return Err(PluginHostError::Plugin(err.to_string()));
+        if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+            let message = err
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    err.get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| err.to_string());
+            return Err(PluginHostError::Plugin(message));
         }
         Ok(val.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    #[must_use]
+    pub fn tail(&self) -> Vec<String> {
+        self.tail.lock().iter().cloned().collect()
+    }
+
+    #[must_use]
+    pub fn status(&self) -> PluginRuntimeStatus {
+        let name = if self.handshake.name.is_empty() {
+            self.name.clone()
+        } else {
+            self.handshake.name.clone()
+        };
+        PluginRuntimeStatus {
+            name,
+            version: self.handshake.version.clone(),
+            protocol: self.handshake.protocol.unwrap_or(PLUGIN_PROTOCOL_VERSION),
+            pid: 0,
+            state: "running".to_string(),
+            log_path: raw_log_path(&self.name).to_string_lossy().into_owned(),
+            restarts: 0,
+            rpc_errors: 0,
+            last_error: None,
+            route_planner: false,
+        }
     }
 
     /// Invokes a JSON-RPC method on the Wasm plugin.
@@ -226,15 +316,37 @@ impl WasmPluginHandle {
     /// # Errors
     /// Returns [`PluginHostError`] if serialization, Wasm execution, or the plugin response fails.
     pub async fn rpc_call(&self, req: &Value) -> Result<Value, PluginHostError> {
+        let started = std::time::Instant::now();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("rpc");
         let mut guard = self.runtime.lock().await;
         let (store, instance) = &mut *guard;
         let res = Self::rpc_call_inner(store, *instance, req);
         drop(guard);
+        if method != "ping" {
+            let elapsed_ms = started.elapsed().as_millis();
+            match &res {
+                Ok(_) => tracing::debug!(
+                    target: "cantus::plugin",
+                    plugin = %self.name,
+                    method,
+                    elapsed_ms,
+                    "plugin rpc ok"
+                ),
+                Err(error) => tracing::debug!(
+                    target: "cantus::plugin",
+                    plugin = %self.name,
+                    method,
+                    elapsed_ms,
+                    %error,
+                    "plugin rpc failed"
+                ),
+            }
+        }
         res
     }
 
     pub async fn on_event(&self, json_payload: String) {
-        let req = json!({ "method": "on_event", "params": json_payload });
+        let req = json!({ "method": "on_event", "params": { "payload": json_payload } });
         let _ = self.rpc_call(&req).await;
     }
 
@@ -243,7 +355,7 @@ impl WasmPluginHandle {
     /// # Errors
     /// Returns [`PluginHostError`] if the RPC call fails.
     pub async fn dispatch_event(&self, message: &Message) -> Result<(), PluginHostError> {
-        let req = json!({ "method": "on_event", "params": message });
+        let req = json!({ "method": "on_event", "params": { "payload": message } });
         let _ = self.rpc_call(&req).await?;
         Ok(())
     }
@@ -262,8 +374,11 @@ impl WasmPluginHandle {
 pub struct WasmSourceManager {
     name: String,
     handle: Arc<WasmPluginHandle>,
-    http: reqwest::Client,
+    http: BoundHttp,
+    route_planner: Arc<OnceLock<Arc<RoutePlanner>>>,
+    strict_route_planner: Arc<AtomicBool>,
     mirror_registry: Arc<OnceLock<Arc<SourceManagerRegistry>>>,
+    warned_unbound: AtomicBool,
 }
 
 impl WasmSourceManager {
@@ -271,14 +386,45 @@ impl WasmSourceManager {
     pub fn new(
         name: String,
         handle: Arc<WasmPluginHandle>,
+        route_planner: Arc<OnceLock<Arc<RoutePlanner>>>,
+        strict_route_planner: Arc<AtomicBool>,
         mirror_registry: Arc<OnceLock<Arc<SourceManagerRegistry>>>,
     ) -> Self {
         Self {
             name,
             handle,
-            http: reqwest::Client::new(),
+            http: BoundHttp::new(),
+            route_planner,
+            strict_route_planner,
             mirror_registry,
+            warned_unbound: AtomicBool::new(false),
         }
+    }
+
+    fn next_address(&self) -> Result<Option<IpAddr>, SourceError> {
+        let Some(_planner) = self.route_planner.get() else {
+            return Ok(None);
+        };
+        if !self.warned_unbound.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                target: "cantus::plugin",
+                plugin = %self.name,
+                "Route planner is enabled, but Wasm plugins cannot bind their own sockets; requests stay on the default IP"
+            );
+        }
+        if self.strict_route_planner.load(Ordering::Relaxed) {
+            return Err(SourceError::Internal(format!(
+                "Wasm plugin {} cannot honor the route planner",
+                self.name
+            )));
+        }
+        Ok(None)
+    }
+}
+
+fn with_address(params: &mut Value, address: Option<IpAddr>) {
+    if let Some(address) = address {
+        params["routePlannerAddress"] = json!(address.to_string());
     }
 }
 
@@ -289,7 +435,10 @@ impl SourceManager for WasmSourceManager {
     }
 
     async fn load_item(&self, identifier: &str) -> Result<Option<LoadResult>, SourceError> {
-        let req = json!({ "method": "load_item", "params": { "identifier": identifier } });
+        let address = self.next_address()?;
+        let mut params = json!({ "identifier": identifier });
+        with_address(&mut params, address);
+        let req = json!({ "method": "load_item", "params": params });
         let resp = self
             .handle
             .rpc_call(&req)
@@ -307,42 +456,50 @@ impl SourceManager for WasmSourceManager {
         &self,
         track: &DecodedTrackData,
     ) -> Result<OpenedAudioStream, SourceError> {
-        let req = json!({
-            "method": "open_stream",
-            "params": {
-                "identifier": track.identifier,
-                "uri": track.uri,
-                "title": track.title,
-                "author": track.author,
-                "isrc": track.isrc,
-                "length": track.length,
-                "sourceName": track.source_name
-            }
+        let address = self.next_address()?;
+        let mut params = json!({
+            "identifier": track.identifier,
+            "uri": track.uri,
+            "title": track.title,
+            "author": track.author,
+            "isrc": track.isrc,
+            "length": track.length,
+            "sourceName": track.source_name
         });
+        with_address(&mut params, address);
+        let req = json!({ "method": "open_stream", "params": params });
         let resp = self
             .handle
             .rpc_call(&req)
             .await
             .map_err(|e| SourceError::Internal(e.to_string()))?;
-        resolve_open_stream(&self.http, &self.mirror_registry, track, &resp).await
+        let client = self.http.client_for(address);
+        resolve_open_stream(
+            &client,
+            &self.mirror_registry,
+            track,
+            &resp,
+            &self.handle.name,
+            &StreamPolicy::default(),
+        )
+        .await
     }
 
     async fn load_lyrics(
         &self,
         track: &DecodedTrackData,
     ) -> Result<Option<cantus_protocol::Lyrics>, SourceError> {
-        let req = json!({
-            "method": "load_lyrics",
-            "params": {
-                "identifier": track.identifier,
-                "uri": track.uri,
-                "title": track.title,
-                "author": track.author,
-                "isrc": track.isrc,
-                "length": track.length,
-                "sourceName": track.source_name
-            }
+        let mut params = json!({
+            "identifier": track.identifier,
+            "uri": track.uri,
+            "title": track.title,
+            "author": track.author,
+            "isrc": track.isrc,
+            "length": track.length,
+            "sourceName": track.source_name
         });
+        with_address(&mut params, self.next_address()?);
+        let req = json!({ "method": "load_lyrics", "params": params });
         let resp = match self.handle.rpc_call(&req).await {
             Ok(val) => val,
             Err(e) if e.to_string().contains("unknown method") => return Ok(None),

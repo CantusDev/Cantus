@@ -11,10 +11,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post};
 use axum::{Json, Router, middleware};
 use cantus_plugin_api::proto::HttpRequest as PluginHttpRequest;
-use cantus_protocol::{ErrorResponse, Git, Info, RoutePlannerFreeAddress, Version};
+use cantus_plugin_host::PluginRuntimeStatus;
+use cantus_protocol::{ErrorResponse, Git, Info, PluginInfo, RoutePlannerFreeAddress, Version};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tower_http::trace::TraceLayer;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -52,8 +55,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(routeplanner_free_addr),
         )
         .route("/v4/routeplanner/free/all", post(routeplanner_free_all))
+        .route("/v4/plugins/status", get(plugin_status))
+        .route("/v4/plugins/{plugin}/logs", get(plugin_logs))
         .route("/v4/plugins/{plugin}/{*path}", any(plugin_http_proxy))
         .route("/v4/websocket", get(ws::ws_handler))
+        .route("/", get(old_websocket))
+        .route("/v3/websocket", get(old_websocket))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             auth_middleware,
@@ -64,8 +71,43 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         let ep = state.config.metrics.prometheus.endpoint.clone();
         router = router.route(&ep, get(get_metrics));
     }
+    router = router.route("/health", get(health));
 
-    router.layer(TraceLayer::new_for_http()).with_state(state)
+    router
+        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(trace_query))
+        .layer(middleware::from_fn(add_api_version_header))
+        .with_state(state)
+}
+
+async fn add_api_version_header(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    response.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("lavalink-api-version"),
+        axum::http::HeaderValue::from_static("4"),
+    );
+    response
+}
+
+async fn old_websocket() {
+    tracing::warn!(
+        "This is the old Lavalink websocket endpoint. Please use /v4/websocket instead."
+    );
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let players: usize = state
+        .sessions
+        .read()
+        .values()
+        .map(|session| session.lock().players.len())
+        .sum();
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptimeSeconds": state.started_at.elapsed().as_secs(),
+        "players": players,
+    }))
 }
 
 async fn auth_middleware(
@@ -82,8 +124,16 @@ async fn auth_middleware(
 
     if provided != Some(expected.as_str()) {
         return Err(json_error(
-            StatusCode::UNAUTHORIZED,
-            "Invalid password.",
+            if provided.is_some() {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            },
+            if provided.is_some() {
+                "Invalid password."
+            } else {
+                "Missing password."
+            },
             &path,
         ));
     }
@@ -98,20 +148,65 @@ impl IntoResponse for ApiError {
     }
 }
 
+tokio::task_local! {
+    static TRACE_REQUESTED: bool;
+}
+
+#[track_caller]
 pub(super) fn json_error(status: StatusCode, message: &str, path: &str) -> ApiError {
+    let trace = TRACE_REQUESTED
+        .try_with(|requested| *requested)
+        .unwrap_or(false)
+        .then(|| error_trace(std::panic::Location::caller()));
     let body = ErrorResponse {
         timestamp: now_ms(),
         status: status.as_u16(),
         error: status.canonical_reason().unwrap_or("Error").to_string(),
-        trace: None,
+        trace,
         message: message.to_string(),
         path: path.to_string(),
     };
     ApiError(Box::new((status, Json(body)).into_response()))
 }
 
+fn error_trace(location: &std::panic::Location<'_>) -> String {
+    let mut trace = format!("at {}:{}", location.file(), location.line());
+    let backtrace = std::backtrace::Backtrace::capture();
+    if matches!(
+        backtrace.status(),
+        std::backtrace::BacktraceStatus::Captured
+    ) {
+        trace.push('\n');
+        trace.push_str(&backtrace.to_string());
+    }
+    trace
+}
+
+async fn trace_query(req: Request, next: Next) -> Response {
+    let requested = req.uri().query().is_some_and(|query| {
+        query
+            .split('&')
+            .any(|pair| pair.split_once('=') == Some(("trace", "true")))
+    });
+    TRACE_REQUESTED.scope(requested, next.run(req)).await
+}
+
 async fn get_version() -> &'static str {
     "4.0.0"
+}
+
+const COMPAT_PLUGINS: [&str; 3] = ["lavasrc-plugin", "lavalyrics-plugin", "lavasearch-plugin"];
+
+fn with_compat_plugins(mut plugins: Vec<PluginInfo>) -> Vec<PluginInfo> {
+    for name in COMPAT_PLUGINS {
+        if !plugins.iter().any(|plugin| plugin.name == name) {
+            plugins.push(PluginInfo {
+                name: name.to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            });
+        }
+    }
+    plugins
 }
 
 async fn get_info(State(state): State<Arc<AppState>>) -> Json<Info> {
@@ -135,26 +230,22 @@ async fn get_info(State(state): State<Arc<AppState>>) -> Json<Info> {
         .collect();
     filters.extend(state.plugin_host.dsp_factories.keys().cloned());
 
-    let mut plugins = state.plugin_host.plugin_infos.clone();
-    for builtin in ["lavasearch-plugin", "lavalyrics-plugin", "lavasrc-plugin"] {
-        if !plugins.iter().any(|p| p.name == builtin) {
-            plugins.push(cantus_protocol::PluginInfo {
-                name: builtin.into(),
-                version: "1.0.0".into(),
-            });
-        }
-    }
+    let plugins = with_compat_plugins(state.plugin_host.plugin_infos.clone());
 
     Json(Info {
         version: Version::from_semver("4.0.0"),
-        build_time: 0,
+        build_time: option_env!("CANTUS_BUILD_TIME_MS")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
         git: Git {
-            branch: "main".into(),
-            commit: "cantus".into(),
-            commit_time: 0,
+            branch: option_env!("CANTUS_GIT_BRANCH").unwrap_or("unknown").into(),
+            commit: option_env!("CANTUS_GIT_COMMIT").unwrap_or("unknown").into(),
+            commit_time: option_env!("CANTUS_GIT_COMMIT_TIME_MS")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         },
-        jvm: "rustc-native".into(),
-        lavaplayer: "cantus-audio-0.1.0".into(),
+        jvm: format!("rustc-{}", env!("CARGO_PKG_VERSION")),
+        lavaplayer: format!("cantus-audio-{}", env!("CARGO_PKG_VERSION")),
         source_managers: state.sources.source_names(),
         filters,
         plugins,
@@ -163,6 +254,17 @@ async fn get_info(State(state): State<Arc<AppState>>) -> Json<Info> {
 
 async fn get_stats(State(state): State<Arc<AppState>>) -> Json<cantus_protocol::Stats> {
     Json(state.collect_stats(false))
+}
+
+async fn plugin_status(State(state): State<Arc<AppState>>) -> Json<Vec<PluginRuntimeStatus>> {
+    Json(state.plugin_host.status())
+}
+
+async fn plugin_logs(State(state): State<Arc<AppState>>, Path(plugin): Path<String>) -> Response {
+    state.plugin_host.stderr_tail(&plugin).map_or_else(
+        || (StatusCode::NOT_FOUND, "unknown plugin").into_response(),
+        |lines| (StatusCode::OK, lines.join("\n")).into_response(),
+    )
 }
 
 async fn routeplanner_status(State(state): State<Arc<AppState>>) -> Response {
@@ -187,13 +289,22 @@ async fn routeplanner_free_addr(
             "/v4/routeplanner/free/address",
         ));
     };
-    let ip: IpAddr = body.address.parse().map_err(|_| {
-        json_error(
-            StatusCode::BAD_REQUEST,
-            "Invalid IP address.",
-            "/v4/routeplanner/free/address",
-        )
-    })?;
+    let ip = if let Ok(ip) = body.address.parse::<IpAddr>() {
+        ip
+    } else {
+        tokio::net::lookup_host((body.address.as_str(), 0))
+            .await
+            .ok()
+            .and_then(|mut addrs| addrs.next())
+            .map(|addr| addr.ip())
+            .ok_or_else(|| {
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid IP address.",
+                    "/v4/routeplanner/free/address",
+                )
+            })?
+    };
     rp.free_address(ip);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -258,18 +369,171 @@ async fn plugin_http_proxy(
     }
 }
 
+fn append_plugin_metrics(out: &mut String, statuses: &[PluginRuntimeStatus]) {
+    out.push_str(
+        "# HELP cantus_plugin_up Whether the plugin process is available (1) or quarantined (0).\n\
+         # TYPE cantus_plugin_up gauge\n\
+         # HELP cantus_plugin_restarts_total Number of plugin restarts.\n\
+         # TYPE cantus_plugin_restarts_total counter\n\
+         # HELP cantus_plugin_rpc_errors_total Number of failed plugin RPC calls.\n\
+         # TYPE cantus_plugin_rpc_errors_total counter\n",
+    );
+    for status in statuses {
+        let plugin = escape_label(&status.name);
+        let up = u8::from(!matches!(
+            status.state.as_str(),
+            "quarantined" | "unavailable" | "stopped"
+        ));
+        let _ = writeln!(out, "cantus_plugin_up{{plugin=\"{plugin}\"}} {up}");
+        let _ = writeln!(
+            out,
+            "cantus_plugin_restarts_total{{plugin=\"{plugin}\"}} {}",
+            status.restarts
+        );
+        let _ = writeln!(
+            out,
+            "cantus_plugin_rpc_errors_total{{plugin=\"{plugin}\"}} {}",
+            status.rpc_errors
+        );
+    }
+}
+
+fn append_session_metrics(state: &AppState, out: &mut String) {
+    let (sessions, pending_events, event_drops, events_sent) = {
+        let sessions = state.sessions.read();
+        let mut pending_events = 0u64;
+        let mut event_drops = 0u64;
+        let mut events_sent = 0u64;
+        for session in sessions.values() {
+            let session = session.lock();
+            pending_events += u64::try_from(session.pending_events.lock().len()).unwrap_or(0);
+            event_drops += session.pending_drops.load(Ordering::Relaxed);
+            events_sent += session.events_sent.load(Ordering::Relaxed);
+        }
+        (sessions.len(), pending_events, event_drops, events_sent)
+    };
+    let _ = writeln!(
+        out,
+        "# HELP lavalink_sessions_total Number of active and resumable sessions\n\
+         # TYPE lavalink_sessions_total gauge\n\
+         lavalink_sessions_total {sessions}\n\
+         # HELP lavalink_session_pending_events Buffered events waiting for a resuming session\n\
+         # TYPE lavalink_session_pending_events gauge\n\
+         lavalink_session_pending_events {pending_events}\n\
+         # HELP lavalink_events_sent_total Events queued for delivery to sessions\n\
+         # TYPE lavalink_events_sent_total counter\n\
+         lavalink_events_sent_total {events_sent}\n\
+         # HELP lavalink_session_event_drops_total Resume events dropped because the replay buffer was full\n\
+         # TYPE lavalink_session_event_drops_total counter\n\
+         lavalink_session_event_drops_total {event_drops}"
+    );
+}
+
 async fn get_metrics(State(state): State<Arc<AppState>>) -> String {
     let st = state.collect_stats(false);
-    format!(
-        "# HELP lavalink_players_total Total number of players\n\
+    let mut out = format!(
+        "# HELP lavalink_players_total Total number of players connected.\n\
          # TYPE lavalink_players_total gauge\n\
          lavalink_players_total {}\n\
-         # HELP lavalink_playing_players Number of playing players\n\
-         # TYPE lavalink_playing_players gauge\n\
-         lavalink_playing_players {}\n\
-         # HELP lavalink_uptime_ms Server uptime in milliseconds\n\
-         # TYPE lavalink_uptime_ms counter\n\
-         lavalink_uptime_ms {}\n",
-        st.players, st.playing_players, st.uptime
-    )
+         # HELP lavalink_playing_players_total Number of players currently playing audio.\n\
+         # TYPE lavalink_playing_players_total gauge\n\
+         lavalink_playing_players_total {}\n\
+         # HELP lavalink_uptime_milliseconds Uptime of the node in milliseconds.\n\
+         # TYPE lavalink_uptime_milliseconds gauge\n\
+         lavalink_uptime_milliseconds {}\n\
+         # HELP lavalink_memory_free_bytes Memory statistics in bytes. (Free)\n\
+         # TYPE lavalink_memory_free_bytes gauge\n\
+         lavalink_memory_free_bytes {}\n\
+         # HELP lavalink_memory_used_bytes Memory statistics in bytes. (Used)\n\
+         # TYPE lavalink_memory_used_bytes gauge\n\
+         lavalink_memory_used_bytes {}\n\
+         # HELP lavalink_memory_allocated_bytes Memory statistics in bytes. (Allocated)\n\
+         # TYPE lavalink_memory_allocated_bytes gauge\n\
+         lavalink_memory_allocated_bytes {}\n\
+         # HELP lavalink_memory_reservable_bytes Memory statistics in bytes. (Reservable)\n\
+         # TYPE lavalink_memory_reservable_bytes gauge\n\
+         lavalink_memory_reservable_bytes {}\n\
+         # HELP lavalink_cpu_cores CPU statistics. (Cores)\n\
+         # TYPE lavalink_cpu_cores gauge\n\
+         lavalink_cpu_cores {}\n\
+         # HELP lavalink_cpu_system_load_percentage CPU statistics. (System Load)\n\
+         # TYPE lavalink_cpu_system_load_percentage gauge\n\
+         lavalink_cpu_system_load_percentage {}\n\
+         # HELP lavalink_cpu_lavalink_load_percentage CPU statistics. (LL Load)\n\
+         # TYPE lavalink_cpu_lavalink_load_percentage gauge\n\
+         lavalink_cpu_lavalink_load_percentage {}\n",
+        st.players,
+        st.playing_players,
+        st.uptime,
+        st.memory.free,
+        st.memory.used,
+        st.memory.allocated,
+        st.memory.reservable,
+        st.cpu.cores,
+        st.cpu.system_load,
+        st.cpu.lavalink_load,
+    );
+
+    append_plugin_metrics(&mut out, &state.plugin_host.status());
+
+    append_session_metrics(&state, &mut out);
+
+    out.push_str(
+        "# HELP lavalink_tracks_played_total Total number of tracks played by source\n\
+         # TYPE lavalink_tracks_played_total counter\n",
+    );
+    let mut played = state.metrics.tracks_played();
+    played.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((source, guild_id), value) in played {
+        let _ = writeln!(
+            out,
+            "lavalink_tracks_played_total{{guild_id=\"{}\",source=\"{}\"}} {}",
+            escape_label(&guild_id),
+            escape_label(&source),
+            value
+        );
+    }
+
+    out.push_str(
+        "# HELP lavalink_item_load_results_total Total number of audio item load results by source and result type\n\
+         # TYPE lavalink_item_load_results_total counter\n",
+    );
+    let mut load_results = state.metrics.load_results();
+    load_results.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((source, result), value) in load_results {
+        let _ = writeln!(
+            out,
+            "lavalink_item_load_results_total{{result=\"{}\",source=\"{}\"}} {}",
+            escape_label(&result),
+            escape_label(&source),
+            value
+        );
+    }
+    out
+}
+
+fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compat_plugins_are_added_once() {
+        let plugins = with_compat_plugins(vec![PluginInfo {
+            name: "lavasrc-plugin".into(),
+            version: "9.9.9".into(),
+        }]);
+        let names: Vec<&str> = plugins.iter().map(|plugin| plugin.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["lavasrc-plugin", "lavalyrics-plugin", "lavasearch-plugin"]
+        );
+        assert_eq!(plugins[0].version, "9.9.9");
+    }
 }

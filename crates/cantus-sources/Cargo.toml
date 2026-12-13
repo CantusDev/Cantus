@@ -9,6 +9,7 @@ async-trait.workspace = true
 bytes.workspace = true
 cantus-audio = { path = "../cantus-audio" }
 cantus-protocol = { path = "../cantus-protocol" }
+futures-util.workspace = true
 ipnet.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
