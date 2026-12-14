@@ -190,23 +190,23 @@ async fn send_payload(params: &RtpPacerParams, state: &mut PacerState, opus: &[u
 }
 
 fn report_stats(params: &RtpPacerParams, state: &mut PacerState) {
-    let stats = std::mem::take(&mut state.stats);
+    let window = std::mem::take(&mut state.stats);
     let elapsed_ms = state.window_started.take().map_or(0, |started| {
         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
     });
-    let fps = stats
+    let fps = window
         .sent
         .saturating_mul(1000)
         .checked_div(elapsed_ms)
         .unwrap_or(0);
     debug!(
         ssrc = params.ssrc,
-        sent = stats.sent,
-        real = stats.real,
-        silence = stats.silence,
-        dave_wait = stats.dave_wait,
-        starved = stats.starved,
-        send_errors = stats.send_errors,
+        sent = window.sent,
+        real = window.real,
+        silence = window.silence,
+        dave_wait = window.dave_wait,
+        starved = window.starved,
+        send_errors = window.send_errors,
         elapsed_ms,
         fps,
         "voice RTP pacing stats"

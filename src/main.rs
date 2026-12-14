@@ -237,17 +237,21 @@ fn main() {
     runtime.block_on(async_main());
 }
 
-async fn async_main() {
-    let _ = std::fs::create_dir_all("plugins");
-    let _ = std::fs::create_dir_all("logs");
-
-    let (cfg, config_warnings) = match config::AppConfig::load(Path::new("cantus.toml")) {
+fn load_config_or_exit() -> (config::AppConfig, Vec<String>) {
+    match config::AppConfig::load(Path::new("cantus.toml")) {
         Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("cantus: {error}");
             std::process::exit(1);
         }
-    };
+    }
+}
+
+async fn async_main() {
+    let _ = std::fs::create_dir_all("plugins");
+    let _ = std::fs::create_dir_all("logs");
+
+    let (cfg, config_warnings) = load_config_or_exit();
 
     let file_appender = tracing_appender::rolling::daily("logs", "cantus.log");
     let (file_writer, _log_guard) = tracing_appender::non_blocking(file_appender);

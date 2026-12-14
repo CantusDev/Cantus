@@ -30,6 +30,11 @@ impl AppConfig {
     ///
     /// Fails when the file cannot be read, is not valid TOML, or holds values
     /// that cannot work at runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the bundled `cantus.example.toml` stops parsing; the
+    /// `example_config_parses` test keeps that from shipping.
     pub fn load(path: &Path) -> Result<(Self, Vec<String>), ConfigError> {
         let location = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
 
