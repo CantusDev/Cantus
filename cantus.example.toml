@@ -1,7 +1,7 @@
 # Cantus configuration (TOML)
 # Copy to `cantus.toml` and adjust. Every key shown is optional unless marked
-# required. Unknown keys are ignored silently, so a typo fails quietly: compare
-# against this file when a setting seems to do nothing.
+# required. The node refuses to start on a syntax error or an invalid value;
+# unknown keys are reported as warnings, so read the log after editing.
 
 # ── HTTP server ──────────────────────────────────────────────────────────────
 

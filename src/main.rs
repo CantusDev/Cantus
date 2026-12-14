@@ -241,7 +241,13 @@ async fn async_main() {
     let _ = std::fs::create_dir_all("plugins");
     let _ = std::fs::create_dir_all("logs");
 
-    let cfg = config::AppConfig::load_or_default(Path::new("cantus.toml"));
+    let (cfg, config_warnings) = match config::AppConfig::load(Path::new("cantus.toml")) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("cantus: {error}");
+            std::process::exit(1);
+        }
+    };
 
     let file_appender = tracing_appender::rolling::daily("logs", "cantus.log");
     let (file_writer, _log_guard) = tracing_appender::non_blocking(file_appender);
@@ -256,6 +262,10 @@ async fn async_main() {
                 .with_writer(file_writer),
         )
         .init();
+
+    for warning in &config_warnings {
+        tracing::warn!("{warning}");
+    }
 
     if cfg.lavalink.server.password == "youshallnotpass" {
         tracing::warn!(

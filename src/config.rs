@@ -3,7 +3,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -20,28 +20,146 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    #[must_use]
-    pub fn load_or_default(path: &Path) -> Self {
+    /// Loads `cantus.toml`, auto-creating it from the bundled example on first run.
+    ///
+    /// Returns the config plus non-fatal warnings. Fatal problems come back as
+    /// [`ConfigError`]: this runs before the tracing subscriber (whose filter is
+    /// part of this very config), so the caller prints them to stderr itself.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file cannot be read, is not valid TOML, or holds values
+    /// that cannot work at runtime.
+    pub fn load(path: &Path) -> Result<(Self, Vec<String>), ConfigError> {
+        let location = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+
         if !path.exists() {
             let template = include_str!("../cantus.example.toml");
-            if std::fs::write(path, template).is_ok() {
-                tracing::info!(path = %path.display(), "created default config file");
+            match std::fs::write(path, template) {
+                Ok(()) => eprintln!(
+                    "cantus: created the default config at {}; edit it to change the listen address",
+                    location.display()
+                ),
+                Err(error) => eprintln!(
+                    "cantus: no config at {} and cannot create one ({error}); \
+                     using the built-in defaults (server {}:{})",
+                    location.display(),
+                    ServerConfig::default().address,
+                    ServerConfig::default().port
+                ),
             }
-            return toml::from_str(template).unwrap_or_default();
+            let config = toml::from_str(template).expect("bundled config template must parse");
+            return Ok((config, Vec::new()));
         }
-        match std::fs::read_to_string(path) {
-            Ok(raw) => match toml::from_str(&raw) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    tracing::error!(path = %path.display(), error = %err, "failed to parse config file; falling back to defaults");
-                    Self::default()
+
+        let raw = std::fs::read_to_string(path).map_err(|error| ConfigError::Read {
+            path: location.clone(),
+            error,
+        })?;
+        // First the syntax (line/column), then the types: `toml::Table` accepts
+        // any well-formed TOML, so the second pass is what catches type errors.
+        let table: toml::Table = toml::from_str(&raw).map_err(|error| ConfigError::Parse {
+            path: location.clone(),
+            error,
+        })?;
+        let config: Self = toml::from_str(&raw).map_err(|error| ConfigError::Parse {
+            path: location.clone(),
+            error,
+        })?;
+        let problems = config.validate();
+        if !problems.is_empty() {
+            return Err(ConfigError::Invalid {
+                path: location,
+                problems,
+            });
+        }
+        Ok((config, unknown_keys(&table)))
+    }
+
+    /// Values that parse but cannot work at runtime. Unknown keys stay warnings
+    /// instead of errors so a Lavalink config keeps loading after new keys land.
+    fn validate(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        let server = &self.lavalink.server;
+
+        if self.server.port == 0 {
+            problems.push("server.port must be 1-65535".to_string());
+        }
+        if self.server.address.parse::<IpAddr>().is_err() {
+            problems.push(format!(
+                "server.address `{}` is not an IP address (use e.g. 0.0.0.0)",
+                self.server.address
+            ));
+        }
+        if server.player_update_interval == 0 {
+            problems.push("cantus.server.playerUpdateInterval must be at least 1".to_string());
+        }
+        if server.opus_encoding_quality > 10 {
+            problems.push(format!(
+                "cantus.server.opusEncodingQuality must be 0-10, got {}",
+                server.opus_encoding_quality
+            ));
+        }
+        if server.memory_budget == Some(0) {
+            problems.push("cantus.server.memoryBudget must be greater than zero".to_string());
+        }
+        if let Some(http) = &server.http_config
+            && http.proxy_port == 0
+        {
+            problems.push("cantus.server.httpConfig.proxyPort must be 1-65535".to_string());
+        }
+        if let Some(ratelimit) = &server.ratelimit {
+            if ratelimit.ip_blocks.is_empty() {
+                problems.push("cantus.server.ratelimit.ipBlocks is empty".to_string());
+            }
+            for cidr in &ratelimit.ip_blocks {
+                if cidr.parse::<IpNet>().is_err() {
+                    problems.push(format!(
+                        "cantus.server.ratelimit.ipBlocks entry `{cidr}` is not CIDR (e.g. 2001:db8::/32)"
+                    ));
                 }
-            },
-            Err(err) => {
-                tracing::error!(path = %path.display(), error = %err, "failed to read config file; falling back to defaults");
-                Self::default()
+            }
+            for ip in &ratelimit.excluded_ips {
+                if ip.parse::<IpAddr>().is_err() {
+                    problems.push(format!(
+                        "cantus.server.ratelimit.excludedIps entry `{ip}` is not an IP address"
+                    ));
+                }
             }
         }
+        for (name, value) in [
+            (
+                "timeouts.connectTimeoutMs",
+                self.timeouts.connect_timeout_ms,
+            ),
+            ("timeouts.socketTimeoutMs", self.timeouts.socket_timeout_ms),
+        ] {
+            if value == Some(0) {
+                problems.push(format!("{name} must be greater than zero"));
+            }
+        }
+        for (target, level) in &self.logging.level {
+            if !is_log_level(level) {
+                problems.push(format!(
+                    "logging.level.{target} `{level}` is not one of trace/debug/info/warn/error/off"
+                ));
+            }
+        }
+        if let Some(level) = &self.logging.plugin_level
+            && !is_log_level(level)
+        {
+            problems.push(format!(
+                "logging.pluginLevel `{level}` is not one of trace/debug/info/warn/error/off"
+            ));
+        }
+        let prometheus = &self.metrics.prometheus;
+        if prometheus.enabled && !prometheus.endpoint.starts_with('/') {
+            problems.push(format!(
+                "metrics.prometheus.endpoint `{}` must start with `/`",
+                prometheus.endpoint
+            ));
+        }
+        problems
     }
 
     #[must_use]
@@ -203,6 +321,205 @@ impl AppConfig {
             strategy,
             retry_limit: rl.retry_limit,
         })
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Read {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        error: toml::de::Error,
+    },
+    Invalid {
+        path: PathBuf,
+        problems: Vec<String>,
+    },
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { path, error } => {
+                write!(f, "cannot read config {}: {error}", path.display())
+            }
+            Self::Parse { path, error } => {
+                write!(f, "cannot parse config {}:\n{error}", path.display())
+            }
+            Self::Invalid { path, problems } => {
+                writeln!(f, "invalid config {}:", path.display())?;
+                for problem in problems {
+                    writeln!(f, "  - {problem}")?;
+                }
+                write!(f, "fix the file and start the node again")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { error, .. } => Some(error),
+            Self::Parse { error, .. } => Some(error),
+            Self::Invalid { .. } => None,
+        }
+    }
+}
+
+fn is_log_level(level: &str) -> bool {
+    matches!(
+        level.to_ascii_lowercase().as_str(),
+        "trace" | "debug" | "info" | "warn" | "error" | "off"
+    )
+}
+
+struct SchemaEntry {
+    table: &'static str,
+    /// Empty means any key is accepted: plugin config, log targets, sources.
+    keys: &'static [&'static str],
+}
+
+const LAVALINK_SERVER_KEYS: &[&str] = &[
+    "password",
+    "playerUpdateInterval",
+    "trackStuckThresholdMs",
+    "opusEncodingQuality",
+    "memoryBudget",
+    "soundcloudSearchEnabled",
+    "soundcloudFilterOutPreviewTracks",
+    "httpConfig",
+    "sources",
+    "filters",
+    "ratelimit",
+];
+
+const RATELIMIT_KEYS: &[&str] = &[
+    "ipBlocks",
+    "excludedIps",
+    "strategy",
+    "retryLimit",
+    "strictPluginRoutePlanner",
+];
+
+const HTTP_CONFIG_KEYS: &[&str] = &["proxyHost", "proxyPort", "proxyUser", "proxyPassword"];
+
+const CONFIG_SCHEMA: &[SchemaEntry] = &[
+    SchemaEntry {
+        table: "",
+        keys: &[
+            "server", "cantus", "lavalink", "metrics", "logging", "timeouts", "plugins",
+        ],
+    },
+    SchemaEntry {
+        table: "server",
+        keys: &["port", "address"],
+    },
+    SchemaEntry {
+        table: "cantus",
+        keys: &["server"],
+    },
+    SchemaEntry {
+        table: "lavalink",
+        keys: &["server"],
+    },
+    SchemaEntry {
+        table: "cantus.server",
+        keys: LAVALINK_SERVER_KEYS,
+    },
+    SchemaEntry {
+        table: "lavalink.server",
+        keys: LAVALINK_SERVER_KEYS,
+    },
+    SchemaEntry {
+        table: "cantus.server.httpConfig",
+        keys: HTTP_CONFIG_KEYS,
+    },
+    SchemaEntry {
+        table: "lavalink.server.httpConfig",
+        keys: HTTP_CONFIG_KEYS,
+    },
+    SchemaEntry {
+        table: "cantus.server.ratelimit",
+        keys: RATELIMIT_KEYS,
+    },
+    SchemaEntry {
+        table: "lavalink.server.ratelimit",
+        keys: RATELIMIT_KEYS,
+    },
+    SchemaEntry {
+        table: "cantus.server.sources",
+        keys: &[],
+    },
+    SchemaEntry {
+        table: "lavalink.server.sources",
+        keys: &[],
+    },
+    SchemaEntry {
+        table: "cantus.server.filters",
+        keys: &[],
+    },
+    SchemaEntry {
+        table: "lavalink.server.filters",
+        keys: &[],
+    },
+    SchemaEntry {
+        table: "logging",
+        keys: &["level", "pluginLevel"],
+    },
+    SchemaEntry {
+        table: "logging.level",
+        keys: &[],
+    },
+    SchemaEntry {
+        table: "timeouts",
+        keys: &["connectTimeoutMs", "socketTimeoutMs"],
+    },
+    SchemaEntry {
+        table: "metrics",
+        keys: &["prometheus"],
+    },
+    SchemaEntry {
+        table: "metrics.prometheus",
+        keys: &["enabled", "endpoint"],
+    },
+    SchemaEntry {
+        table: "plugins",
+        keys: &[],
+    },
+];
+
+fn unknown_keys(table: &toml::Table) -> Vec<String> {
+    let mut keys = Vec::new();
+    collect_unknown(table, "", &mut keys);
+    keys.into_iter()
+        .map(|key| format!("unknown config key `{key}` (ignored; check the spelling)"))
+        .collect()
+}
+
+fn collect_unknown(table: &toml::Table, path: &str, unknown: &mut Vec<String>) {
+    let Some(schema) = CONFIG_SCHEMA.iter().find(|entry| entry.table == path) else {
+        return;
+    };
+    if schema.keys.is_empty() {
+        return;
+    }
+    for (key, value) in table {
+        let key_path = if path.is_empty() {
+            key.clone()
+        } else {
+            format!("{path}.{key}")
+        };
+        if !schema.keys.contains(&key.as_str()) {
+            unknown.push(key_path);
+            continue;
+        }
+        if let toml::Value::Table(child) = value {
+            collect_unknown(child, &key_path, unknown);
+        }
     }
 }
 
@@ -534,5 +851,122 @@ mod tests {
         assert_eq!(cfg.timeouts.connect_timeout_ms, Some(10_000));
         assert_eq!(cfg.logging.plugin_level.as_deref(), Some("trace"));
         assert!(!cfg.metrics.prometheus.enabled);
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cantus-config-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn load_temp(name: &str, contents: &str) -> Result<(AppConfig, Vec<String>), ConfigError> {
+        let dir = temp_dir(name);
+        let path = dir.join("cantus.toml");
+        std::fs::write(&path, contents).unwrap();
+        let loaded = AppConfig::load(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        loaded
+    }
+
+    #[test]
+    fn top_level_server_table_sets_the_listen_addr() {
+        let (cfg, warnings) =
+            load_temp("listen", "[server]\nport = 3018\naddress = \"127.0.0.1\"\n").unwrap();
+        assert_eq!(cfg.server.port, 3018);
+        assert_eq!(cfg.server.address, "127.0.0.1");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn type_mismatch_is_a_parse_error() {
+        let error = load_temp("types", "[server]\nport = \"3018\"\n").unwrap_err();
+        assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
+        // The message must name the file, or a startup log is useless.
+        assert!(error.to_string().contains("cannot parse config"));
+    }
+
+    #[test]
+    fn yaml_style_array_without_commas_is_rejected() {
+        // The exact mistake that silently fell back to defaults in the field.
+        let error = load_temp(
+            "providers",
+            "[plugins.cantus-src]\nproviders = [\n  \"ytmsearch:%QUERY%\"\n  \"ytsearch:%QUERY%\"\n]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
+    }
+
+    #[test]
+    fn invalid_values_are_rejected() {
+        let error = load_temp(
+            "values",
+            "[server]\nport = 0\naddress = \"not-an-ip\"\n\n[cantus.server]\nopusEncodingQuality = 11\n",
+        )
+        .unwrap_err();
+        let ConfigError::Invalid { problems, .. } = error else {
+            panic!("expected invalid values, got {error}");
+        };
+        assert!(problems.iter().any(|p| p.contains("server.port")));
+        assert!(problems.iter().any(|p| p.contains("server.address")));
+        assert!(problems.iter().any(|p| p.contains("opusEncodingQuality")));
+    }
+
+    #[test]
+    fn unknown_keys_are_warnings() {
+        let (cfg, warnings) = load_temp("unknown", "[server]\nport = 3018\nprot = 3000\n").unwrap();
+        assert_eq!(cfg.server.port, 3018);
+        assert!(
+            warnings.iter().any(|w| w.contains("server.prot")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn plugin_tables_are_passed_through_untouched() {
+        // Core cannot know plugin schemas, so any key under `[plugins.*]` must
+        // load without errors or warnings, however deeply nested.
+        let (cfg, warnings) = load_temp(
+            "plugins",
+            r#"
+[plugins.some-future-plugin]
+anythingGoes = true
+nested = { list = [1, 2, 3], table = { deep = "yes" } }
+urls = ["https://a", "https://b"]
+
+[plugins.some-future-plugin.sub]
+keyWithAnyCase = 1.5
+
+[plugins.cantus-yt]
+clients = ["ANDROID_VR"]
+"#,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.plugins.len(), 2);
+        assert!(cfg.plugins.contains_key("some-future-plugin"));
+    }
+
+    #[test]
+    fn missing_config_is_created() {
+        let dir = temp_dir("missing");
+        let path = dir.join("cantus.toml");
+        let (cfg, warnings) = AppConfig::load(&path).unwrap();
+        assert!(path.exists());
+        assert_eq!(cfg.server.port, 2333);
+        assert!(warnings.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn example_config_validates_clean() {
+        let raw = include_str!("../cantus.example.toml");
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+        let table: toml::Table = toml::from_str(raw).unwrap();
+        assert!(
+            unknown_keys(&table).is_empty(),
+            "{:?}",
+            unknown_keys(&table)
+        );
     }
 }
