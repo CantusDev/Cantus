@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -33,29 +33,45 @@ struct PacerState {
     nonce: u32,
     speaking: bool,
     silence_left: u8,
+    starve_streak: u64,
+    dave_wait_streak: u64,
+    stats: WindowStats,
+    window_started: Option<Instant>,
+}
+
+/// Counters for one report window, reset every `STATS_INTERVAL` frames.
+/// Invariant: `sent == real + starved + dave_wait + silence`.
+#[derive(Default)]
+struct WindowStats {
     sent: u64,
-    sent_real: u64,
-    sent_silence: u64,
-    dropped_dave: u64,
+    real: u64,
+    /// Opus silence sent because the player had no decoded frame while playing.
     starved: u64,
+    /// Opus silence sent because DAVE had no key ratchet for the decoded frame.
+    dave_wait: u64,
+    /// Opus silence sent while no track was playing (the speaking tail).
+    silence: u64,
     send_errors: u64,
 }
 
 impl PacerState {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             seq: 0,
             timestamp: 0,
             nonce: 1,
             speaking: false,
             silence_left: 0,
-            sent: 0,
-            sent_real: 0,
-            sent_silence: 0,
-            dropped_dave: 0,
-            starved: 0,
-            send_errors: 0,
+            starve_streak: 0,
+            dave_wait_streak: 0,
+            stats: WindowStats::default(),
+            window_started: None,
         }
+    }
+
+    fn reset_window(&mut self) {
+        self.stats = WindowStats::default();
+        self.window_started = None;
     }
 }
 
@@ -72,21 +88,14 @@ fn update_speaking(params: &RtpPacerParams, state: &mut PacerState, active: bool
 fn frame_payload(params: &RtpPacerParams, state: &mut PacerState, pkt: &[u8]) -> Option<Vec<u8>> {
     let mut dave = params.dave.lock();
     if dave.protocol_version() > 0 && !dave.is_e2ee_active() {
-        state.dropped_dave = state.dropped_dave.saturating_add(1);
-        if state.dropped_dave == DAVE_WAIT_WARN_FRAMES {
-            warn!(
-                ssrc = params.ssrc,
-                dropped = state.dropped_dave,
-                "voice audio is waiting for a DAVE key ratchet"
-            );
-        }
         return None;
     }
     let e2ee = dave.encrypt_audio_frame(pkt).into_owned();
     drop(dave);
 
-    state.starved = 0;
-    state.sent_real = state.sent_real.saturating_add(1);
+    state.starve_streak = 0;
+    state.dave_wait_streak = 0;
+    state.stats.real = state.stats.real.saturating_add(1);
     if !state.speaking {
         update_speaking(params, state, true);
     }
@@ -94,10 +103,19 @@ fn frame_payload(params: &RtpPacerParams, state: &mut PacerState, pkt: &[u8]) ->
     Some(e2ee)
 }
 
+#[derive(Clone, Copy)]
+enum SilenceKind {
+    /// The player had no decoded frame ready while a track was playing.
+    PlayerStarved,
+    /// The player had a frame, but DAVE has no key ratchet to encrypt it.
+    DaveWait,
+}
+
 fn silence_payload(
     params: &RtpPacerParams,
     state: &mut PacerState,
     playing: bool,
+    kind: SilenceKind,
 ) -> Option<Vec<u8>> {
     if !playing {
         if state.silence_left == 0 {
@@ -107,22 +125,39 @@ fn silence_payload(
         if state.silence_left == 0 && state.speaking {
             update_speaking(params, state, false);
         }
-        state.sent_silence = state.sent_silence.saturating_add(1);
+        state.stats.silence = state.stats.silence.saturating_add(1);
         return Some(SILENCE_OPUS_FRAME.to_vec());
     }
     if !state.speaking {
         update_speaking(params, state, true);
     }
     state.silence_left = SILENCE_HOLD_FRAMES;
-    state.starved = state.starved.saturating_add(1);
-    if state.starved.is_multiple_of(STARVATION_FRAMES) {
-        warn!(
-            ssrc = params.ssrc,
-            frames = state.starved,
-            "voice pacer has no decoded audio while a track is playing"
-        );
+    match kind {
+        SilenceKind::PlayerStarved => {
+            state.dave_wait_streak = 0;
+            state.stats.starved = state.stats.starved.saturating_add(1);
+            state.starve_streak = state.starve_streak.saturating_add(1);
+            if state.starve_streak.is_multiple_of(STARVATION_FRAMES) {
+                warn!(
+                    ssrc = params.ssrc,
+                    frames = state.starve_streak,
+                    "voice pacer has no decoded audio while a track is playing"
+                );
+            }
+        }
+        SilenceKind::DaveWait => {
+            state.starve_streak = 0;
+            state.stats.dave_wait = state.stats.dave_wait.saturating_add(1);
+            state.dave_wait_streak = state.dave_wait_streak.saturating_add(1);
+            if state.dave_wait_streak == DAVE_WAIT_WARN_FRAMES {
+                warn!(
+                    ssrc = params.ssrc,
+                    frames = state.dave_wait_streak,
+                    "voice audio is waiting for a DAVE key ratchet"
+                );
+            }
+        }
     }
-    state.sent_silence = state.sent_silence.saturating_add(1);
     Some(SILENCE_OPUS_FRAME.to_vec())
 }
 
@@ -134,9 +169,12 @@ async fn send_payload(params: &RtpPacerParams, state: &mut PacerState, opus: &[u
     else {
         return;
     };
+    if state.window_started.is_none() {
+        state.window_started = Some(Instant::now());
+    }
     if let Err(error) = params.socket.send(&rtp).await {
-        state.send_errors = state.send_errors.saturating_add(1);
-        if state.send_errors == 1 {
+        state.stats.send_errors = state.stats.send_errors.saturating_add(1);
+        if state.stats.send_errors == 1 {
             warn!(ssrc = params.ssrc, %error, "voice RTP send failed");
         }
     }
@@ -145,25 +183,44 @@ async fn send_payload(params: &RtpPacerParams, state: &mut PacerState, opus: &[u
         .timestamp
         .wrapping_add(u32::try_from(FRAME_SAMPLES).unwrap_or(960));
     state.nonce = state.nonce.wrapping_add(1);
-    state.sent = state.sent.saturating_add(1);
-    if state.sent.is_multiple_of(STATS_INTERVAL) {
-        debug!(
-            ssrc = params.ssrc,
-            sent = state.sent,
-            real = state.sent_real,
-            silence = state.sent_silence,
-            dropped_dave = state.dropped_dave,
-            starved = state.starved,
-            send_errors = state.send_errors,
-            "voice RTP pacing stats"
-        );
+    state.stats.sent = state.stats.sent.saturating_add(1);
+    if state.stats.sent >= STATS_INTERVAL {
+        report_stats(params, state);
     }
+}
+
+fn report_stats(params: &RtpPacerParams, state: &mut PacerState) {
+    let stats = std::mem::take(&mut state.stats);
+    let elapsed_ms = state.window_started.take().map_or(0, |started| {
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    });
+    let fps = stats
+        .sent
+        .saturating_mul(1000)
+        .checked_div(elapsed_ms)
+        .unwrap_or(0);
+    debug!(
+        ssrc = params.ssrc,
+        sent = stats.sent,
+        real = stats.real,
+        silence = stats.silence,
+        dave_wait = stats.dave_wait,
+        starved = stats.starved,
+        send_errors = stats.send_errors,
+        elapsed_ms,
+        fps,
+        "voice RTP pacing stats"
+    );
 }
 
 pub async fn run_rtp_pacer(mut params: RtpPacerParams) {
     let mut state = PacerState::new();
     let mut interval = tokio::time::interval(Duration::from_millis(FRAME_DURATION_MS));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Media pacing has to catch up, never skip: a tick that lands more than 20ms
+    // late would drop the whole 20ms frame with `Skip`, so the receiver gets less
+    // audio than real time and its jitter buffer underruns. `Burst` replays the
+    // missed slots from the decode-ahead buffer instead.
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
 
     loop {
         tokio::select! {
@@ -182,11 +239,15 @@ pub async fn run_rtp_pacer(mut params: RtpPacerParams) {
                 };
                 let payload = match maybe_opus {
                     Some(pkt) => frame_payload(&params, &mut state, &pkt)
-                        .or_else(|| silence_payload(&params, &mut state, playing)),
-                    None => silence_payload(&params, &mut state, playing),
+                        .or_else(|| silence_payload(&params, &mut state, playing, SilenceKind::DaveWait)),
+                    None => silence_payload(&params, &mut state, playing, SilenceKind::PlayerStarved),
                 };
                 if let Some(opus) = payload {
                     send_payload(&params, &mut state, &opus).await;
+                } else {
+                    // Nothing to send: drop the partial window so idle time is
+                    // never part of the next pacing report.
+                    state.reset_window();
                 }
             }
         }
