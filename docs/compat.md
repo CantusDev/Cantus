@@ -111,7 +111,11 @@ LavaSearch APIs by looking for plugin names in `/v4/info`. Cantus implements
 those APIs natively, so `plugins` also lists `lavasrc-plugin`,
 `lavalyrics-plugin`, and `lavasearch-plugin` as compatibility descriptors
 (version `0.1.0`). Real out-of-process plugins are listed next to them. These
-entries advertise the HTTP surface only; no JVM plugin is loaded.
+entries advertise the HTTP surface only; no JVM plugin is loaded. Set
+`search = false` or `lyrics = false` under
+`[cantus.server.internalPlugins]` to hide the matching descriptor and disable
+the `/v4/loadsearch` or `/v4/lyrics` routes respectively. Both default to
+`true`.
 | `retryLimit` | done | Retries source calls on ban before returning the error. |
 | `free/address`, `free/all` | done | |
 

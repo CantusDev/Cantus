@@ -399,8 +399,11 @@ const LAVALINK_SERVER_KEYS: &[&str] = &[
     "httpConfig",
     "sources",
     "filters",
+    "internalPlugins",
     "ratelimit",
 ];
+
+const INTERNAL_PLUGIN_KEYS: &[&str] = &["search", "lyrics"];
 
 const RATELIMIT_KEYS: &[&str] = &[
     "ipBlocks",
@@ -470,6 +473,14 @@ const CONFIG_SCHEMA: &[SchemaEntry] = &[
     SchemaEntry {
         table: "lavalink.server.filters",
         keys: &[],
+    },
+    SchemaEntry {
+        table: "cantus.server.internalPlugins",
+        keys: INTERNAL_PLUGIN_KEYS,
+    },
+    SchemaEntry {
+        table: "lavalink.server.internalPlugins",
+        keys: INTERNAL_PLUGIN_KEYS,
     },
     SchemaEntry {
         table: "logging",
@@ -565,7 +576,24 @@ pub struct LavalinkServerConfig {
     pub http_config: Option<HttpConfig>,
     pub sources: HashMap<String, bool>,
     pub filters: HashMap<String, bool>,
+    pub internal_plugins: InternalPluginsConfig,
     pub ratelimit: Option<RateLimitConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct InternalPluginsConfig {
+    pub search: bool,
+    pub lyrics: bool,
+}
+
+impl Default for InternalPluginsConfig {
+    fn default() -> Self {
+        Self {
+            search: true,
+            lyrics: true,
+        }
+    }
 }
 
 impl Default for LavalinkServerConfig {
@@ -590,6 +618,7 @@ impl Default for LavalinkServerConfig {
             http_config: None,
             sources,
             filters: HashMap::new(),
+            internal_plugins: InternalPluginsConfig::default(),
             ratelimit: None,
         }
     }
@@ -879,7 +908,7 @@ mod tests {
             load_temp("listen", "[server]\nport = 3018\naddress = \"127.0.0.1\"\n").unwrap();
         assert_eq!(cfg.server.port, 3018);
         assert_eq!(cfg.server.address, "127.0.0.1");
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, Vec::<String>::new());
     }
 
     #[test]
@@ -946,7 +975,7 @@ clients = ["ANDROID_VR"]
 "#,
         )
         .unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(warnings, Vec::<String>::new());
         assert_eq!(cfg.plugins.len(), 2);
         assert!(cfg.plugins.contains_key("some-future-plugin"));
     }
@@ -958,7 +987,7 @@ clients = ["ANDROID_VR"]
         let (cfg, warnings) = AppConfig::load(&path).unwrap();
         assert!(path.exists());
         assert_eq!(cfg.server.port, 2333);
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, Vec::<String>::new());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -966,12 +995,41 @@ clients = ["ANDROID_VR"]
     fn example_config_validates_clean() {
         let raw = include_str!("../cantus.example.toml");
         let cfg: AppConfig = toml::from_str(raw).unwrap();
-        assert!(cfg.validate().is_empty(), "{:?}", cfg.validate());
+        assert_eq!(cfg.validate(), Vec::<String>::new());
         let table: toml::Table = toml::from_str(raw).unwrap();
+        assert_eq!(unknown_keys(&table), Vec::<String>::new());
+    }
+
+    #[test]
+    fn internal_plugins_default_on_and_can_be_disabled() {
+        let defaults = AppConfig::default().lavalink.server.internal_plugins;
+        assert!(defaults.search);
+        assert!(defaults.lyrics);
+
+        let cfg: AppConfig =
+            toml::from_str("[cantus.server.internalPlugins]\nsearch = false\nlyrics = false\n")
+                .unwrap();
+        assert!(!cfg.lavalink.server.internal_plugins.search);
+        assert!(!cfg.lavalink.server.internal_plugins.lyrics);
+
+        let cfg: AppConfig =
+            toml::from_str("[cantus.server]\ninternalPlugins = { lyrics = false }\n").unwrap();
+        assert!(cfg.lavalink.server.internal_plugins.search);
+        assert!(!cfg.lavalink.server.internal_plugins.lyrics);
+    }
+
+    #[test]
+    fn unknown_internal_plugin_key_is_a_warning() {
+        let (cfg, warnings) = load_temp(
+            "internal-plugins",
+            "[cantus.server.internalPlugins]\nsearch = false\nluirics = false\n",
+        )
+        .unwrap();
+        assert!(!cfg.lavalink.server.internal_plugins.search);
+        assert_eq!(warnings.len(), 1);
         assert!(
-            unknown_keys(&table).is_empty(),
-            "{:?}",
-            unknown_keys(&table)
+            warnings[0].contains("cantus.server.internalPlugins.luirics"),
+            "{warnings:?}"
         );
     }
 }

@@ -60,6 +60,16 @@ rotation = true
 channelMix = true
 lowPass = true
 
+# ── Internal plugins ─────────────────────────────────────────────────────────
+# Built-in features that clients see as Lavalink plugins. Setting a key to
+# `false` hides its compatibility plugin from `/v4/info` and disables its HTTP
+# routes: `/v4/loadsearch` for search, and `/v4/lyrics` plus the player lyrics
+# and subscription routes for lyrics.
+
+[cantus.server.internalPlugins]
+search = true
+lyrics = true
+
 # ── Route planner (commented) ────────────────────────────────────────────────
 # Rotates outbound addresses across `ipBlocks`. Only plugin fetches honour the
 # planner today; built-in sources connect directly.

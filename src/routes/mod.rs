@@ -21,21 +21,12 @@ use std::sync::atomic::Ordering;
 use tower_http::trace::TraceLayer;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let api = Router::new()
+    let internal = &state.config.lavalink.server.internal_plugins;
+    let mut api = Router::new()
         .route("/version", get(get_version))
         .route("/v4/info", get(get_info))
         .route("/v4/stats", get(get_stats))
         .route("/v4/loadtracks", get(tracks::load_tracks))
-        .route("/v4/loadsearch", get(tracks::load_search))
-        .route("/v4/lyrics", get(tracks::get_lyrics))
-        .route(
-            "/v4/sessions/{session_id}/players/{guild_id}/track/lyrics",
-            get(tracks::get_player_lyrics),
-        )
-        .route(
-            "/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe",
-            post(tracks::subscribe_lyrics).delete(tracks::unsubscribe_lyrics),
-        )
         .route("/v4/decodetrack", get(tracks::decode_track))
         .route("/v4/decodetracks", post(tracks::decode_tracks))
         .route("/v4/sessions/{session_id}", patch(players::update_session))
@@ -60,11 +51,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v4/plugins/{plugin}/{*path}", any(plugin_http_proxy))
         .route("/v4/websocket", get(ws::ws_handler))
         .route("/", get(old_websocket))
-        .route("/v3/websocket", get(old_websocket))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            auth_middleware,
-        ));
+        .route("/v3/websocket", get(old_websocket));
+
+    if internal.search {
+        api = api.route("/v4/loadsearch", get(tracks::load_search));
+    }
+    if internal.lyrics {
+        api = api
+            .route("/v4/lyrics", get(tracks::get_lyrics))
+            .route(
+                "/v4/sessions/{session_id}/players/{guild_id}/track/lyrics",
+                get(tracks::get_player_lyrics),
+            )
+            .route(
+                "/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe",
+                post(tracks::subscribe_lyrics).delete(tracks::unsubscribe_lyrics),
+            );
+    }
+
+    let api = api.layer(middleware::from_fn_with_state(
+        Arc::clone(&state),
+        auth_middleware,
+    ));
 
     let mut router = api;
     if state.config.metrics.prometheus.enabled {
@@ -195,11 +203,18 @@ async fn get_version() -> &'static str {
     "4.0.0"
 }
 
-const COMPAT_PLUGINS: [&str; 3] = ["lavasrc-plugin", "lavalyrics-plugin", "lavasearch-plugin"];
-
-fn with_compat_plugins(mut plugins: Vec<PluginInfo>) -> Vec<PluginInfo> {
-    for name in COMPAT_PLUGINS {
-        if !plugins.iter().any(|plugin| plugin.name == name) {
+fn with_compat_plugins(
+    mut plugins: Vec<PluginInfo>,
+    search_enabled: bool,
+    lyrics_enabled: bool,
+) -> Vec<PluginInfo> {
+    let compat = [
+        ("lavasrc-plugin", true),
+        ("lavalyrics-plugin", lyrics_enabled),
+        ("lavasearch-plugin", search_enabled),
+    ];
+    for (name, enabled) in compat {
+        if enabled && !plugins.iter().any(|plugin| plugin.name == name) {
             plugins.push(PluginInfo {
                 name: name.to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -230,7 +245,12 @@ async fn get_info(State(state): State<Arc<AppState>>) -> Json<Info> {
         .collect();
     filters.extend(state.plugin_host.dsp_factories.keys().cloned());
 
-    let plugins = with_compat_plugins(state.plugin_host.plugin_infos.clone());
+    let internal = &state.config.lavalink.server.internal_plugins;
+    let plugins = with_compat_plugins(
+        state.plugin_host.plugin_infos.clone(),
+        internal.search,
+        internal.lyrics,
+    );
 
     Json(Info {
         version: Version::from_semver("4.0.0"),
@@ -525,15 +545,34 @@ mod tests {
 
     #[test]
     fn compat_plugins_are_added_once() {
-        let plugins = with_compat_plugins(vec![PluginInfo {
-            name: "lavasrc-plugin".into(),
-            version: "9.9.9".into(),
-        }]);
+        let plugins = with_compat_plugins(
+            vec![PluginInfo {
+                name: "lavasrc-plugin".into(),
+                version: "9.9.9".into(),
+            }],
+            true,
+            true,
+        );
         let names: Vec<&str> = plugins.iter().map(|plugin| plugin.name.as_str()).collect();
         assert_eq!(
             names,
             vec!["lavasrc-plugin", "lavalyrics-plugin", "lavasearch-plugin"]
         );
         assert_eq!(plugins[0].version, "9.9.9");
+    }
+
+    #[test]
+    fn disabled_compat_plugins_are_not_advertised() {
+        let plugins = with_compat_plugins(vec![], false, false);
+        let names: Vec<&str> = plugins.iter().map(|plugin| plugin.name.as_str()).collect();
+        assert_eq!(names, vec!["lavasrc-plugin"]);
+
+        let plugins = with_compat_plugins(vec![], false, true);
+        let names: Vec<&str> = plugins.iter().map(|plugin| plugin.name.as_str()).collect();
+        assert_eq!(names, vec!["lavasrc-plugin", "lavalyrics-plugin"]);
+
+        let plugins = with_compat_plugins(vec![], true, false);
+        let names: Vec<&str> = plugins.iter().map(|plugin| plugin.name.as_str()).collect();
+        assert_eq!(names, vec!["lavasrc-plugin", "lavasearch-plugin"]);
     }
 }
