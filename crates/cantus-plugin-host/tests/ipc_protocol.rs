@@ -3,8 +3,10 @@ use cantus_sources::{PlannerStrategy, RoutePlanner, RoutePlannerConfig, SourceMa
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+
+static SCRIPT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn python_available() -> bool {
     std::process::Command::new("python3")
@@ -14,9 +16,10 @@ fn python_available() -> bool {
 }
 
 fn write_script(name: &str, body: &str) -> PathBuf {
+    let seq = SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("cantus-ipc-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(name);
+    let path = dir.join(format!("{seq}-{name}"));
     std::fs::write(&path, body).unwrap();
     path
 }
