@@ -434,7 +434,7 @@ impl SourceManager for WasmSourceManager {
         &self.name
     }
 
-    fn lyrics_provider_key(&self) -> Option<&str> {
+    fn provider_key(&self) -> Option<&str> {
         Some(&self.handle.name)
     }
 

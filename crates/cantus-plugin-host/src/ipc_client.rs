@@ -1537,7 +1537,7 @@ impl SourceManager for IpcSourceManager {
         &self.name
     }
 
-    fn lyrics_provider_key(&self) -> Option<&str> {
+    fn provider_key(&self) -> Option<&str> {
         Some(&self.handle.name)
     }
 

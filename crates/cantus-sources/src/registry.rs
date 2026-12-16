@@ -43,9 +43,9 @@ pub trait SourceManager: Send + Sync {
     async fn load_lyrics(&self, _track: &DecodedTrackData) -> Result<Option<Lyrics>, SourceError> {
         Ok(None)
     }
-    /// Identifies managers that share one upstream lyrics provider (for example, one plugin
-    /// advertising several source names), so a lyrics lookup asks that provider only once.
-    fn lyrics_provider_key(&self) -> Option<&str> {
+    /// Identifies managers that share one upstream provider (for example, one plugin
+    /// advertising several source names), so a lookup asks that provider only once.
+    fn provider_key(&self) -> Option<&str> {
         None
     }
 }
@@ -74,7 +74,13 @@ impl SourceManagerRegistry {
     }
 
     pub async fn load_item(&self, identifier: &str) -> LoadResult {
+        let mut tried_providers: HashSet<&str> = HashSet::new();
         for mgr in &self.managers {
+            if let Some(provider) = mgr.provider_key()
+                && !tried_providers.insert(provider)
+            {
+                continue;
+            }
             match mgr.load_item(identifier).await {
                 Ok(Some(res)) => return res,
                 Ok(None) => {}
@@ -101,7 +107,13 @@ impl SourceManagerRegistry {
         query: &str,
         types: &[SearchType],
     ) -> Result<Option<SearchResult>, SourceError> {
+        let mut tried_providers: HashSet<&str> = HashSet::new();
         for mgr in &self.managers {
+            if let Some(provider) = mgr.provider_key()
+                && !tried_providers.insert(provider)
+            {
+                continue;
+            }
             if let Some(res) = mgr.load_search(query, types).await? {
                 return Ok(Some(res));
             }
@@ -140,7 +152,7 @@ impl SourceManagerRegistry {
 
     /// Fetches lyrics for `track`, trying `track.source_name` first unless `skip_track_source` is set.
     ///
-    /// Source managers sharing a [`SourceManager::lyrics_provider_key`] are queried only once per
+    /// Source managers sharing a [`SourceManager::provider_key`] are queried only once per
     /// request. Errors from individual providers are logged and skipped; an error is returned only
     /// when no lyrics were found and at least one provider failed.
     ///
@@ -170,7 +182,7 @@ impl SourceManagerRegistry {
         let mut last_error: Option<SourceError> = None;
 
         for mgr in order {
-            if let Some(provider) = mgr.lyrics_provider_key()
+            if let Some(provider) = mgr.provider_key()
                 && !tried_providers.insert(provider)
             {
                 continue;
@@ -252,6 +264,7 @@ mod tests {
         }
 
         async fn load_item(&self, _identifier: &str) -> Result<Option<LoadResult>, SourceError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(None)
         }
 
@@ -280,7 +293,7 @@ mod tests {
             }
         }
 
-        fn lyrics_provider_key(&self) -> Option<&str> {
+        fn provider_key(&self) -> Option<&str> {
             self.provider
         }
     }
@@ -343,6 +356,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.and_then(|l| l.text), Some("found".to_string()));
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(third_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_provider_key_is_queried_only_once_for_load_item() {
+        let (first, first_calls) =
+            FakeManager::new("spotify", Some("cantus-src"), Behavior::NotFound);
+        let (second, second_calls) =
+            FakeManager::new("deezer", Some("cantus-src"), Behavior::NotFound);
+        let (third, third_calls) =
+            FakeManager::new("youtube", Some("cantus-yt"), Behavior::NotFound);
+
+        let mut registry = SourceManagerRegistry::new();
+        registry.register(first);
+        registry.register(second);
+        registry.register(third);
+
+        let result = registry.load_item("ytsearch:test").await;
+        assert!(matches!(result, LoadResult::Empty(_)));
         assert_eq!(first_calls.load(Ordering::Relaxed), 1);
         assert_eq!(second_calls.load(Ordering::Relaxed), 0);
         assert_eq!(third_calls.load(Ordering::Relaxed), 1);
