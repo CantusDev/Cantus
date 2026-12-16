@@ -222,6 +222,7 @@ async fn handle_ws(
         None
     };
     if let Some(sess) = removed {
+        crate::lyrics::clear_session(&state, &session_id);
         let players = {
             let mut g = sess.lock();
             std::mem::take(&mut g.players)

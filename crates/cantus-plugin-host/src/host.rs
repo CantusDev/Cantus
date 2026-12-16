@@ -261,8 +261,12 @@ impl PluginHost {
         }
 
         let mut entries = tokio::fs::read_dir(dir).await?;
+        let mut paths = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
+            paths.push(entry.path());
+        }
+        paths.sort();
+        for path in paths {
             if !path.is_dir() {
                 if let Some((name, runtime)) = detect_compiled_runtime(&path) {
                     let manifest = manifest_from_runtime(name, runtime);

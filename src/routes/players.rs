@@ -578,6 +578,7 @@ pub(super) async fn destroy_player(
         ));
     };
     let removed = sess.lock().players.remove(&guild_id);
+    crate::lyrics::unsubscribe(&state, &session_id, &guild_id);
     if removed.is_some() {
         state.dispatch_plugin_event(serde_json::json!({
             "type": "PlayerDestroyEvent",

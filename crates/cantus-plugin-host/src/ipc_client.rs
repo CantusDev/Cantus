@@ -1537,6 +1537,10 @@ impl SourceManager for IpcSourceManager {
         &self.name
     }
 
+    fn lyrics_provider_key(&self) -> Option<&str> {
+        Some(&self.handle.name)
+    }
+
     async fn load_item(&self, identifier: &str) -> Result<Option<LoadResult>, SourceError> {
         let attempts = self.max_attempts();
         for attempt in 0..attempts {

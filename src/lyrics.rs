@@ -1,8 +1,9 @@
 use crate::state::{AppState, LyricsSubscription};
 use cantus_audio::SharedAudioPlayer;
-use cantus_protocol::{DecodedTrackData, EmittedEvent, Lyrics};
+use cantus_protocol::{DecodedTrackData, EmittedEvent, Lyrics, LyricsLine};
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::warn;
 
 const LINE_TICK: Duration = Duration::from_millis(100);
 
@@ -48,13 +49,24 @@ fn is_current(
 }
 
 async fn fetch_lyrics(state: &AppState, encoded: &str, skip_track_source: bool) -> Option<Lyrics> {
-    let decoded = DecodedTrackData::decode_base64(encoded).ok()?;
-    state
-        .sources
-        .load_lyrics(&decoded, skip_track_source)
-        .await
-        .ok()
-        .flatten()
+    let decoded = match DecodedTrackData::decode_base64(encoded) {
+        Ok(decoded) => decoded,
+        Err(err) => {
+            warn!(error = %err, "failed to decode track for lyrics");
+            return None;
+        }
+    };
+    match state.sources.load_lyrics(&decoded, skip_track_source).await {
+        Ok(lyrics) => lyrics,
+        Err(err) => {
+            warn!(error = %err, "failed to load lyrics");
+            None
+        }
+    }
+}
+
+fn line_index_at(lines: &[LyricsLine], position: u64) -> Option<usize> {
+    lines.iter().rposition(|line| line.timestamp <= position)
 }
 
 pub fn subscribe(state: &Arc<AppState>, session_id: &str, guild_id: &str, skip_track_source: bool) {
@@ -171,7 +183,7 @@ async fn stream_lines(
         let Some(position) = current_position(&state, &session_id, &guild_id) else {
             return;
         };
-        let Some(index) = lines.iter().rposition(|line| line.timestamp <= position) else {
+        let Some(index) = line_index_at(&lines, position) else {
             continue;
         };
         if last_sent == Some(index) {
@@ -188,5 +200,35 @@ async fn stream_lines(
                 skipped,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(timestamps: &[u64]) -> Vec<LyricsLine> {
+        timestamps
+            .iter()
+            .enumerate()
+            .map(|(i, &timestamp)| LyricsLine {
+                timestamp,
+                duration: None,
+                line: format!("line {i}"),
+                plugin: serde_json::Map::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn line_index_follows_playback_position() {
+        let lines = lines(&[1_000, 2_000, 2_000, 4_000]);
+        assert_eq!(line_index_at(&lines, 0), None);
+        assert_eq!(line_index_at(&lines, 999), None);
+        assert_eq!(line_index_at(&lines, 1_000), Some(0));
+        assert_eq!(line_index_at(&lines, 1_999), Some(0));
+        assert_eq!(line_index_at(&lines, 2_000), Some(2));
+        assert_eq!(line_index_at(&lines, 10_000), Some(3));
+        assert_eq!(line_index_at(&[], 1_000), None);
     }
 }

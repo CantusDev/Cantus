@@ -434,6 +434,10 @@ impl SourceManager for WasmSourceManager {
         &self.name
     }
 
+    fn lyrics_provider_key(&self) -> Option<&str> {
+        Some(&self.handle.name)
+    }
+
     async fn load_item(&self, identifier: &str) -> Result<Option<LoadResult>, SourceError> {
         let address = self.next_address()?;
         let mut params = json!({ "identifier": identifier });
