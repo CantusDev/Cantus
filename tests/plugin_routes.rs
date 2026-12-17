@@ -5,9 +5,19 @@ use cantus_plugin_host::PluginHost;
 use cantus_sources::{LocalAudioSourceManager, SourceManagerRegistry};
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
+
+struct TestDir(PathBuf);
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_file("logs/plugins/root-plugin.log");
+    }
+}
 
 const ROOT_PLUGIN: &str = r#"
 import json, sys
@@ -68,7 +78,7 @@ fn python_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-async fn start_server() -> String {
+async fn start_server() -> (String, TestDir) {
     let dir = std::env::temp_dir().join(format!("cantus-plugin-routes-{}", std::process::id()));
     let plugin_dir = dir.join("root-plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();
@@ -118,8 +128,7 @@ command = ["python3", "main.py"]
     tokio::spawn(async move {
         axum::serve(listener, build_router(state)).await.unwrap();
     });
-    std::mem::forget(dir);
-    format!("http://{addr}")
+    (format!("http://{addr}"), TestDir(dir))
 }
 
 #[tokio::test]
@@ -127,7 +136,7 @@ async fn plugin_can_export_authenticated_root_routes() {
     if !python_available() {
         return;
     }
-    let base = start_server().await;
+    let (base, _dir) = start_server().await;
     let client = reqwest::Client::new();
 
     let unauth = client
