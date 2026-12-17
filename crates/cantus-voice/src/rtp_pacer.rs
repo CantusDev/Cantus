@@ -85,15 +85,16 @@ fn update_speaking(params: &RtpPacerParams, state: &mut PacerState, active: bool
     let _ = params.ws_out.send(WsMessage::Text(msg.to_string().into()));
 }
 
-fn frame_payload(params: &RtpPacerParams, state: &mut PacerState, pkt: &[u8]) -> Option<Vec<u8>> {
-    // DAVE transitions can hold the manager for a while. Never block the 20 ms
-    // pacing loop behind MLS work; send silence and resume once the key is ready.
-    let mut dave = params.dave.try_lock()?;
+fn frame_payload(
+    params: &RtpPacerParams,
+    state: &mut PacerState,
+    dave: &mut DaveManager,
+    pkt: &[u8],
+) -> Option<Vec<u8>> {
     if dave.protocol_version() > 0 && !dave.is_e2ee_active() {
         return None;
     }
     let e2ee = dave.encrypt_audio_frame(pkt).into_owned();
-    drop(dave);
 
     state.starve_streak = 0;
     state.dave_wait_streak = 0;
@@ -235,14 +236,43 @@ pub async fn run_rtp_pacer(mut params: RtpPacerParams) {
                 }
             }
             _ = interval.tick() => {
-                let (maybe_opus, playing) = {
-                    let mut guard = params.player.lock();
-                    (guard.provide_opus_frame(), guard.is_playing())
-                };
-                let payload = match maybe_opus {
-                    Some(pkt) => frame_payload(&params, &mut state, &pkt)
-                        .or_else(|| silence_payload(&params, &mut state, playing, SilenceKind::DaveWait)),
-                    None => silence_payload(&params, &mut state, playing, SilenceKind::PlayerStarved),
+                // DAVE transitions can hold the manager for a while. Never
+                // block the 20 ms pacing loop behind MLS work, and do not take
+                // a decoded frame out of the player until it can be encrypted:
+                // otherwise every stalled tick silently drops 20 ms of music.
+                let payload = {
+                    let dave = params.dave.try_lock();
+                    match dave {
+                        Some(mut dave)
+                            if dave.protocol_version() == 0 || dave.is_e2ee_active() =>
+                        {
+                            let (maybe_opus, playing) = {
+                                let mut guard = params.player.lock();
+                                (guard.provide_opus_frame(), guard.is_playing())
+                            };
+                            match maybe_opus {
+                                Some(pkt) => frame_payload(&params, &mut state, &mut dave, &pkt)
+                                    .or_else(|| {
+                                        silence_payload(
+                                            &params,
+                                            &mut state,
+                                            playing,
+                                            SilenceKind::DaveWait,
+                                        )
+                                    }),
+                                None => silence_payload(
+                                    &params,
+                                    &mut state,
+                                    playing,
+                                    SilenceKind::PlayerStarved,
+                                ),
+                            }
+                        }
+                        _ => {
+                            let playing = params.player.lock().is_playing();
+                            silence_payload(&params, &mut state, playing, SilenceKind::DaveWait)
+                        }
+                    }
                 };
                 if let Some(opus) = payload {
                     send_payload(&params, &mut state, &opus).await;

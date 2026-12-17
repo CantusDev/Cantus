@@ -338,11 +338,14 @@ impl AudioPlayer {
     }
 
     pub fn set_volume(&mut self, volume: i32) {
-        self.volume = volume.clamp(0, 1000);
+        let volume = volume.clamp(0, 1000);
+        if volume == self.volume {
+            return;
+        }
+        self.volume = volume;
         if let Some(active) = &mut self.active {
-            active.epoch += 1;
             let _ = active.controls.send(WorkerCommand::Volume {
-                volume: self.volume,
+                volume,
                 epoch: active.epoch,
             });
         }
@@ -354,9 +357,11 @@ impl AudioPlayer {
     }
 
     pub fn set_filters(&mut self, filters: Filters) {
+        if self.filter_chain.raw == filters {
+            return;
+        }
         self.filter_chain = FilterChain::from_protocol(filters, &self.plugin_factories);
         if let Some(active) = &mut self.active {
-            active.epoch += 1;
             let _ = active.controls.send(WorkerCommand::Filters {
                 filters: Box::new(FilterChain::from_protocol(
                     self.filter_chain.raw.clone(),
@@ -380,13 +385,17 @@ impl AudioPlayer {
         let Some(active) = &mut self.active else {
             return Ok(());
         };
-        active.epoch += 1;
+        let next_epoch = active.epoch + 1;
         let (ack_tx, ack_rx) = sync_channel(1);
-        let _ = active.controls.send(WorkerCommand::Seek {
-            position_ms,
-            epoch: active.epoch,
-            ack: ack_tx,
-        });
+        active
+            .controls
+            .send(WorkerCommand::Seek {
+                position_ms,
+                epoch: next_epoch,
+                ack: ack_tx,
+            })
+            .map_err(|_| AudioDecodeError::Worker("decode worker stopped unexpectedly".into()))?;
+        active.epoch = next_epoch;
         active.position_ms = position_ms;
         self.filter_chain.reset();
         match ack_rx.recv_timeout(Duration::from_millis(SEEK_ACK_WAIT_MS)) {
@@ -559,6 +568,13 @@ impl Drop for AudioPlayer {
     }
 }
 
+enum CommandOutcome {
+    Continue,
+    Stop,
+    SeekApplied,
+    SeekFailed,
+}
+
 fn apply_command(
     command: WorkerCommand,
     decoder: &mut AnyDecoder,
@@ -566,9 +582,9 @@ fn apply_command(
     volume: &mut i32,
     epoch: &mut u64,
     position_ms: &mut u64,
-) -> bool {
+) -> CommandOutcome {
     match command {
-        WorkerCommand::Stop => return true,
+        WorkerCommand::Stop => return CommandOutcome::Stop,
         WorkerCommand::Seek {
             position_ms: target,
             epoch: next_epoch,
@@ -576,11 +592,17 @@ fn apply_command(
         } => {
             *epoch = next_epoch;
             let result = decoder.seek(target);
-            if result.is_ok() {
+            let applied = result.is_ok();
+            if applied {
                 *position_ms = target;
                 filters.reset();
             }
             let _ = ack.send(result.map_err(|e| e.to_string()));
+            return if applied {
+                CommandOutcome::SeekApplied
+            } else {
+                CommandOutcome::SeekFailed
+            };
         }
         WorkerCommand::Volume {
             volume: next_volume,
@@ -597,7 +619,7 @@ fn apply_command(
             *filters = *next_filters;
         }
     }
-    false
+    CommandOutcome::Continue
 }
 
 struct WorkerParams {
@@ -607,6 +629,35 @@ struct WorkerParams {
     volume: i32,
     position_ms: u64,
     stuck_threshold_frames: u64,
+}
+
+fn wait_after_eof(
+    decoder: &mut AnyDecoder,
+    filters: &mut FilterChain,
+    volume: &mut i32,
+    epoch: &mut u64,
+    position_ms: &mut u64,
+    frames: &SyncSender<WorkerOutput>,
+    controls: &Receiver<WorkerCommand>,
+) -> bool {
+    let mut end_epoch = *epoch;
+    loop {
+        let Ok(command) = controls.recv() else {
+            return false;
+        };
+        match apply_command(command, decoder, filters, volume, epoch, position_ms) {
+            CommandOutcome::Stop => return false,
+            CommandOutcome::SeekApplied => return true,
+            CommandOutcome::Continue | CommandOutcome::SeekFailed => {
+                if *epoch != end_epoch {
+                    if frames.send(WorkerOutput::End { epoch: *epoch }).is_err() {
+                        return false;
+                    }
+                    end_epoch = *epoch;
+                }
+            }
+        }
+    }
 }
 
 fn decode_worker(
@@ -628,13 +679,16 @@ fn decode_worker(
 
     loop {
         while let Ok(command) = controls.try_recv() {
-            if apply_command(
-                command,
-                &mut decoder,
-                &mut filters,
-                &mut volume,
-                &mut epoch,
-                &mut position_ms,
+            if matches!(
+                apply_command(
+                    command,
+                    &mut decoder,
+                    &mut filters,
+                    &mut volume,
+                    &mut epoch,
+                    &mut position_ms,
+                ),
+                CommandOutcome::Stop
             ) {
                 return;
             }
@@ -676,8 +730,20 @@ fn decode_worker(
                 }
             }
             Ok(false) => {
-                let _ = frames.send(WorkerOutput::End { epoch });
-                return;
+                if frames.send(WorkerOutput::End { epoch }).is_err() {
+                    return;
+                }
+                if !wait_after_eof(
+                    &mut decoder,
+                    &mut filters,
+                    &mut volume,
+                    &mut epoch,
+                    &mut position_ms,
+                    frames,
+                    controls,
+                ) {
+                    return;
+                }
             }
             Err(error) => {
                 stuck += 1;

@@ -3,8 +3,8 @@ use cantus_audio::filters::FilterChain;
 use cantus_audio::format::{FRAME_SAMPLES, PcmBuffer, SAMPLE_RATE};
 use cantus_audio::{AudioPlayer, PlayerEvent, SymphoniaDecoder};
 use cantus_protocol::{
-    Band, ChannelMix, Distortion, Filters, Karaoke, LowPass, Rotation, Timescale, Track, TrackInfo,
-    Tremolo, Vibrato,
+    AudioTrackEndReason, Band, ChannelMix, Distortion, Filters, Karaoke, LowPass, Omissible,
+    Rotation, Timescale, Track, TrackInfo, Tremolo, Vibrato,
 };
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -165,4 +165,136 @@ fn audio_player_lifecycle_emits_start_and_end() {
         rx.try_recv().unwrap(),
         PlayerEvent::TrackEnd { .. }
     ));
+}
+
+fn test_track(length_ms: i64) -> Track {
+    Track {
+        encoded: "test".into(),
+        info: TrackInfo {
+            identifier: "test".into(),
+            is_seekable: true,
+            author: "Tester".into(),
+            length: length_ms,
+            is_stream: false,
+            position: 0,
+            title: "Sine".into(),
+            uri: None,
+            source_name: "local".into(),
+            artwork_url: None,
+            isrc: None,
+        },
+        plugin_info: serde_json::Map::default(),
+        user_data: serde_json::Map::default(),
+    }
+}
+
+fn drain_player(player: &mut AudioPlayer, limit: usize) -> usize {
+    let mut frames = 0;
+    while player.current_track().is_some() && frames < limit {
+        if player.provide_opus_frame().is_some() {
+            frames += 1;
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    frames
+}
+
+fn collect_events(rx: &mut mpsc::UnboundedReceiver<PlayerEvent>) -> Vec<PlayerEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+#[test]
+fn volume_and_filter_updates_keep_buffered_audio() {
+    let wav = make_sine_wav(440, 6000);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut player = AudioPlayer::new(
+        "session".into(),
+        "999".into(),
+        Arc::new(HashMap::new()),
+        tx,
+        5000,
+        10,
+    )
+    .unwrap();
+    player
+        .play(
+            test_track(6000),
+            Box::new(Cursor::new(wav)),
+            Some("wav"),
+            None,
+            None,
+        )
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut frames = 0;
+    for _ in 0..10 {
+        assert!(player.provide_opus_frame().is_some());
+        frames += 1;
+    }
+    player.set_volume(80);
+    player.set_filters(Filters {
+        volume: Omissible::Present(0.5),
+        ..Filters::default()
+    });
+    frames += drain_player(&mut player, 1000);
+    assert_eq!(frames, 300);
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        PlayerEvent::TrackEnd {
+            reason: AudioTrackEndReason::Finished,
+            ..
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::TrackException { .. }))
+    );
+}
+
+#[test]
+fn volume_update_after_worker_eof_finishes_cleanly() {
+    let wav = make_sine_wav(440, 60);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut player = AudioPlayer::new(
+        "session".into(),
+        "999".into(),
+        Arc::new(HashMap::new()),
+        tx,
+        5000,
+        10,
+    )
+    .unwrap();
+    player
+        .play(
+            test_track(60),
+            Box::new(Cursor::new(wav)),
+            Some("wav"),
+            None,
+            None,
+        )
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    player.set_volume(80);
+    let frames = drain_player(&mut player, 100);
+    assert_eq!(frames, 3);
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        PlayerEvent::TrackEnd {
+            reason: AudioTrackEndReason::Finished,
+            ..
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::TrackException { .. }))
+    );
 }
