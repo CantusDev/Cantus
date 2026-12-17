@@ -15,12 +15,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+
+mod watchdog;
 
 fn source_enabled(cfg: &config::AppConfig, names: &[&str], default: bool) -> bool {
     names
@@ -230,6 +232,11 @@ fn spawn_background_tasks(
 
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_name_fn(|| {
+            static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            format!("cantus-rt-{id}")
+        })
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)
         .build()
@@ -276,6 +283,7 @@ async fn async_main() {
             "server.password is still the default value; set a unique password before exposing this node"
         );
     }
+    watchdog::start();
     if !cfg.plugins.is_empty() {
         let mut keys: Vec<&str> = cfg.plugins.keys().map(String::as_str).collect();
         keys.sort_unstable();
