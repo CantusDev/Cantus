@@ -352,6 +352,31 @@ fn handle_dave_json_op(
 type VoiceWsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// Builds the voice WebSocket URL from a Discord `VOICE_SERVER_UPDATE` endpoint.
+///
+/// Discord may include a path component such as `seas.discord.media:443/<channel_id>`; the path
+/// must be preserved and `?v=8` appended directly, while pathless endpoints keep the `/` path.
+fn voice_ws_url(endpoint: &str) -> String {
+    let endpoint = endpoint.trim();
+    let endpoint = endpoint
+        .strip_prefix("wss://")
+        .or_else(|| endpoint.strip_prefix("ws://"))
+        .unwrap_or(endpoint);
+    let (base, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
+    let base = base.trim_end_matches('/');
+    let base = if base.contains('/') {
+        base.to_string()
+    } else {
+        format!("{base}/")
+    };
+    let mut query_parts: Vec<&str> = query
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("v="))
+        .collect();
+    query_parts.push("v=8");
+    format!("wss://{base}?{}", query_parts.join("&"))
+}
+
 async fn connect_and_identify(
     session_id: &str,
     guild_id: &str,
@@ -359,13 +384,7 @@ async fn connect_and_identify(
     voice_state: &VoiceState,
     events_tx: &mpsc::UnboundedSender<VoiceEvent>,
 ) -> Option<VoiceWsStream> {
-    let host = voice_state
-        .endpoint
-        .strip_prefix("wss://")
-        .or_else(|| voice_state.endpoint.strip_prefix("ws://"))
-        .unwrap_or(&voice_state.endpoint);
-    let host = host.strip_suffix(":80").unwrap_or(host);
-    let url = format!("wss://{host}/?v=8");
+    let url = voice_ws_url(&voice_state.endpoint);
     debug!(guild_id = %guild_id, url = %url, "connecting to Discord voice websocket");
 
     let (mut ws_stream, _) = match connect_async(&url).await {
@@ -678,8 +697,44 @@ fn send_dave_outgoing(out_tx: &mpsc::UnboundedSender<WsMessage>, items: Vec<Dave
 
 #[cfg(test)]
 mod tests {
-    use super::udp_endpoints;
+    use super::{udp_endpoints, voice_ws_url};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[test]
+    fn voice_ws_url_preserves_endpoint_path() {
+        assert_eq!(
+            voice_ws_url("seas.discord.media:443/1281127763079725142"),
+            "wss://seas.discord.media:443/1281127763079725142?v=8"
+        );
+        assert_eq!(
+            voice_ws_url("wss://seas.discord.media:443/1281127763079725142/"),
+            "wss://seas.discord.media:443/1281127763079725142?v=8"
+        );
+    }
+
+    #[test]
+    fn voice_ws_url_keeps_root_for_pathless_endpoints() {
+        assert_eq!(
+            voice_ws_url("seas.discord.media:443"),
+            "wss://seas.discord.media:443/?v=8"
+        );
+        assert_eq!(
+            voice_ws_url("seas.discord.media"),
+            "wss://seas.discord.media/?v=8"
+        );
+        assert_eq!(
+            voice_ws_url("ws://seas.discord.media:443/"),
+            "wss://seas.discord.media:443/?v=8"
+        );
+    }
+
+    #[test]
+    fn voice_ws_url_replaces_existing_version_query() {
+        assert_eq!(
+            voice_ws_url("seas.discord.media:443/123?v=4&foo=bar"),
+            "wss://seas.discord.media:443/123?foo=bar&v=8"
+        );
+    }
 
     #[test]
     fn udp_endpoints_ipv4() {
