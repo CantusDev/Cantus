@@ -34,12 +34,6 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: cantus-linux-aarch64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: cantus-macos-x86_64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: cantus-macos-arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: cantus-windows-x86_64.exe
@@ -82,14 +76,62 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
 
+  build-macos:
+    # GitHub-hosted macOS capacity is unreliable. Never let a missing macOS
+    # runner block publishing the release artifacts that did build.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: cantus-macos-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: cantus-macos-arm64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Prepare artifact
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/cantus"
+          cp "$BIN" "${{ matrix.artifact }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+
   release:
     needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
         with:
+          pattern: cantus-linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cantus-windows-*
           path: dist
           merge-multiple: true
 
@@ -109,3 +151,30 @@ jobs:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && (inputs.tag != '' && inputs.tag || format('alpha-{0}', github.sha)) || github.ref_name }}
           prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || (contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc')) }}
           files: dist/*
+
+  release-macos:
+    needs: [release, build-macos]
+    if: always() && needs.release.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: cantus-macos-*
+          path: dist-macos
+          merge-multiple: true
+
+      - name: Upload macOS artifacts to existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && (inputs.tag != '' && inputs.tag || format('alpha-{0}', github.sha)) || github.ref_name }}"
+          shopt -s nullglob
+          files=(dist-macos/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::warning::macOS build produced no artifacts; release $TAG was published without macOS binaries"
+            exit 0
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber --repo "${{ github.repository }}"
