@@ -1,15 +1,17 @@
 use crate::dsp_loader::CdylibDspFactory;
+use crate::host_bridge::HostBridge;
 use crate::ipc_client::{
     Broker, IpcPluginHandle, IpcSourceManager, PluginHostError, PluginRuntimeStatus, ServicePolicy,
 };
+use crate::plugin_routes::{allows_method, match_path};
 use crate::wasm_client::{WasmPluginHandle, WasmSourceManager};
 use cantus_audio::DspPluginFactory;
 use cantus_plugin_api::manifest::MANIFEST_VERSION;
-use cantus_plugin_api::proto::{HttpRequest, HttpResponse};
+use cantus_plugin_api::proto::{HttpRequest, HttpResponse, HttpRoute};
 use cantus_plugin_api::{PluginManifest, PluginRuntime};
 use cantus_protocol::{Message, PluginInfo};
 use cantus_sources::{RoutePlanner, SourceManagerRegistry};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -25,11 +27,75 @@ pub struct PluginHost {
     pub dsp_factories: HashMap<String, Arc<dyn DspPluginFactory>>,
     pub plugin_infos: Vec<PluginInfo>,
     pub broker: Arc<Broker>,
+    pub host_bridge: Arc<HostBridge>,
+}
+
+#[derive(Debug, Clone)]
+pub enum PluginRouteResolution {
+    Match {
+        plugin: String,
+        params: HashMap<String, String>,
+    },
+    MethodNotAllowed {
+        allow: Vec<String>,
+    },
+    NotFound,
 }
 
 impl PluginHost {
     pub fn set_mirror_registry(&self, registry: Arc<SourceManagerRegistry>) {
+        self.host_bridge.set_sources(Arc::clone(&registry));
         let _ = self.mirror_registry.set(registry);
+    }
+
+    #[must_use]
+    pub fn has_root_routes(&self) -> bool {
+        self.ipc_plugins
+            .values()
+            .any(|plugin| !plugin.handshake.routes.is_empty())
+            || self
+                .wasm_plugins
+                .values()
+                .any(|plugin| !plugin.handshake.routes.is_empty())
+    }
+
+    #[must_use]
+    pub fn resolve_http_route(&self, method: &str, path: &str) -> PluginRouteResolution {
+        let mut entries: Vec<(&String, &Vec<HttpRoute>)> = self
+            .ipc_plugins
+            .iter()
+            .map(|(name, plugin)| (name, &plugin.handshake.routes))
+            .chain(
+                self.wasm_plugins
+                    .iter()
+                    .map(|(name, plugin)| (name, &plugin.handshake.routes)),
+            )
+            .collect();
+        entries.sort_by(|left, right| left.0.cmp(right.0));
+        let mut path_matched = false;
+        let mut allow = BTreeSet::new();
+        for (plugin, routes) in entries {
+            for route in routes {
+                let Some(params) = match_path(&route.path, path) else {
+                    continue;
+                };
+                if allows_method(route, method) {
+                    return PluginRouteResolution::Match {
+                        plugin: plugin.clone(),
+                        params,
+                    };
+                }
+                path_matched = true;
+                allow.extend(route.methods.iter().cloned());
+            }
+        }
+        if path_matched {
+            PluginRouteResolution::MethodNotAllowed {
+                allow: allow.into_iter().collect(),
+            }
+        } else {
+            PluginRouteResolution::NotFound
+        }
     }
 
     pub fn set_route_planner(&self, planner: Arc<RoutePlanner>, strict: bool) {
@@ -169,13 +235,14 @@ async fn spawn_ipc_plugin(
     plugin_configs: &HashMap<String, serde_json::Value>,
 ) {
     let initial_config = lookup_plugin_config(plugin_configs, &manifest.name);
-    match IpcPluginHandle::spawn_with_broker(
+    match IpcPluginHandle::spawn_with_broker_and_host(
         &manifest.name,
         command,
         workdir,
         &manifest.env,
         initial_config,
         Some(Arc::clone(&host.broker)),
+        Arc::clone(&host.host_bridge),
     )
     .await
     {
@@ -430,6 +497,7 @@ async fn load_manifest_plugin(
                 &manifest.name,
                 &wasm_path,
                 lookup_plugin_config(plugin_configs, &manifest.name),
+                Arc::clone(&host.host_bridge),
             )
             .await
             {

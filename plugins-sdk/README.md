@@ -4,7 +4,7 @@ Cantus supports polyglot plugins under `plugins/<name>/` via `plugin.toml` manif
 
 ## 1. Out-of-Process JSON-RPC (`ipc_process`)
 
-Ideal for **source managers**, **search providers**, and **custom REST endpoints** (`/v4/plugins/<name>/*`) in any language that reads/writes newline-delimited JSON on `stdin`/`stdout` (Rust, Go, Bun/TypeScript, Node.js, Python, etc.).
+Ideal for **source managers**, **search providers**, **root REST endpoints**, and **custom endpoints** (`/v4/plugins/<name>/*`) in any language that reads/writes newline-delimited JSON on `stdin`/`stdout` (Rust, Go, Bun/TypeScript, Node.js, Python, etc.).
 
 ```toml
 name = "my-source-plugin"
@@ -50,11 +50,48 @@ Reply with the same `id`:
   "roles": [],
   "protocol": 1,
   "capabilities": { "routeplanner": true, "http_proxy": false, "mirrors": false },
-  "limits": { "max_inflight": 32, "max_response_bytes": 8388608 }
+  "limits": { "max_inflight": 32, "max_response_bytes": 8388608 },
+  "routes": [
+    { "path": "/v4/loadstream", "methods": ["GET"] },
+    { "path": "/v4/tracks/{id}", "methods": ["GET"] }
+  ]
 }
 ```
 
 `limits.max_inflight` caps concurrent requests (default `1`) and `limits.max_response_bytes` caps a single response (default 8 MiB). Unknown capability keys are warned about and ignored. `roles` is optional; `["service"]` registers the plugin with the host broker.
+
+### Root routes
+
+A plugin can expose routes outside `/v4/plugins/<name>/` by returning them in the handshake's `routes` array. Routes are handled through the plugin's `handle_http` method, require the normal `Authorization` header, and never override a core route; core routes always win and unmatched requests fall through to the plugin table.
+
+- `path` must start with `/`. `{name}` captures one segment and a trailing `{*name}` captures the remaining path (possibly empty).
+- `methods` is optional; omitted or empty accepts every method. A path that matches another method returns `405` with `Allow`.
+- The request passed to `handle_http` contains the actual root `path`, `query`, `headers`, `body`, and a `params` object with captured path parameters.
+- `status`, response `headers`, and `body` returned by `handle_http` are forwarded to the HTTP client. Responses are buffered and size-limited; use a core endpoint for long streaming audio responses.
+- Invalid route declarations are logged and ignored. Route changes on re-handshake are not hot-reloaded.
+
+### Host functions
+
+Plugins can call the node's source registry without reimplementing it by sending a `host_call` notification with their own id:
+
+```json
+{ "id": "h:1", "method": "host_call", "params": { "function": "sources.load_item", "params": { "identifier": "ytsearch:never gonna give you up" }, "timeoutMs": 5000 } }
+```
+
+The host replies with the same id and `result` or `error`:
+
+```json
+{ "id": "h:1", "result": { "loadType": "search", "data": [] } }
+```
+
+Available functions:
+
+- **`sources.load_item`** — `{ "identifier": "..." }` returns a Lavalink v4 `LoadResult`.
+- **`sources.load_search`** — `{ "query": "...", "types": ["track", "playlist"] }` returns a `SearchResult` or `null`.
+- **`sources.load_lyrics`** — `{ "track": "<encoded track>", "skipTrackSource": false }` returns `Lyrics` or `null`.
+- **`sources.open_stream`** — `{ "track": "<encoded track>" }` returns `{ "url", "headers", "hintExt" }` for URL-backed streams. Non-URL streams return `unsupported`.
+
+Host call failures use `{ "code", "message" }` with `invalid_request`, `unknown_method`, `source_error`, `unsupported`, or `internal`. Host calls are independent of the service broker and are available to every plugin runtime. WASM guests use the equivalent `env.host_call(ptr, len)` import with `{ "function", "params", "timeoutMs"? }`; it returns `{ "result": ... }` or `{ "error": { "code", "message" } }`.
 
 ### Services
 
@@ -151,4 +188,4 @@ library = "libmy_dsp.so"
 
 ## 3. WebAssembly (`wasm`)
 
-Wasm plugins use the same JSON-RPC methods as IPC plugins and can import `env.log(level, ptr, len)` (0 trace, 1 debug, 2 info, 3 warn, 4 error) to write to the main log. They can only perform HTTP through the host `env.http_request` import, so host-mediated media fetch is bound to the route planner address, but the guest's own sockets cannot be.
+Wasm plugins use the same JSON-RPC methods as IPC plugins and can declare root `routes` in their handshake. They can import `env.log(level, ptr, len)` (0 trace, 1 debug, 2 info, 3 warn, 4 error) to write to the main log and `env.host_call(ptr, len)` to call the host source functions. They can only perform HTTP through the host `env.http_request` import, so host-mediated media fetch is bound to the route planner address, but the guest's own sockets cannot be.

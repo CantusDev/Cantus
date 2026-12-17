@@ -3,15 +3,15 @@ mod tracks;
 mod ws;
 
 use crate::state::{AppState, now_ms};
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post};
 use axum::{Json, Router, middleware};
 use cantus_plugin_api::proto::HttpRequest as PluginHttpRequest;
-use cantus_plugin_host::PluginRuntimeStatus;
+use cantus_plugin_host::{PluginRouteResolution, PluginRuntimeStatus};
 use cantus_protocol::{ErrorResponse, Git, Info, PluginInfo, RoutePlannerFreeAddress, Version};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -67,6 +67,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 "/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe",
                 post(tracks::subscribe_lyrics).delete(tracks::unsubscribe_lyrics),
             );
+    }
+
+    if state.plugin_host.has_root_routes() {
+        api = api.fallback(plugin_root_http);
     }
 
     let api = api.layer(middleware::from_fn_with_state(
@@ -346,12 +350,58 @@ async fn plugin_http_proxy(
     Path((plugin, subpath)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let plugin_path = format!("/{subpath}");
+    let error_path = format!("/v4/plugins/{plugin}/{subpath}");
+    forward_to_plugin(
+        &state,
+        &plugin,
+        req,
+        plugin_path,
+        HashMap::new(),
+        &error_path,
+    )
+    .await
+}
+
+async fn plugin_root_http(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let method = req.method().as_str().to_ascii_uppercase();
+    let path = req.uri().path().to_string();
+    match state.plugin_host.resolve_http_route(&method, &path) {
+        PluginRouteResolution::Match { plugin, params } => {
+            let error_path = path.clone();
+            forward_to_plugin(&state, &plugin, req, path, params, &error_path).await
+        }
+        PluginRouteResolution::MethodNotAllowed { allow } => {
+            let mut response =
+                json_error(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.", &path)
+                    .into_response();
+            if let Ok(value) = HeaderValue::from_str(&allow.join(", ")) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::ALLOW, value);
+            }
+            response
+        }
+        PluginRouteResolution::NotFound => {
+            json_error(StatusCode::NOT_FOUND, "Route not found.", &path).into_response()
+        }
+    }
+}
+
+async fn forward_to_plugin(
+    state: &AppState,
+    plugin: &str,
+    req: Request,
+    path: String,
+    params: HashMap<String, String>,
+    error_path: &str,
+) -> Response {
     let method = req.method().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     let mut headers = HashMap::new();
-    for (k, v) in req.headers() {
-        if let Ok(val) = v.to_str() {
-            headers.insert(k.to_string(), val.to_string());
+    for (name, value) in req.headers() {
+        if let Ok(value) = value.to_str() {
+            headers.insert(name.to_string(), value.to_string());
         }
     }
     let body: Bytes = axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024)
@@ -360,33 +410,39 @@ async fn plugin_http_proxy(
 
     let plugin_req = PluginHttpRequest {
         method,
-        path: format!("/{subpath}"),
+        path,
         query,
         headers,
         body: body.to_vec(),
+        params,
     };
 
-    match state.plugin_host.handle_http(&plugin, plugin_req).await {
-        Some(Ok(resp)) => {
-            let status = u16::try_from(resp.status)
-                .ok()
-                .and_then(|c| StatusCode::from_u16(c).ok())
-                .unwrap_or(StatusCode::OK);
-            (status, resp.body).into_response()
+    match state.plugin_host.handle_http(plugin, plugin_req).await {
+        Some(Ok(resp)) => plugin_http_response(resp),
+        Some(Err(error)) => {
+            json_error(StatusCode::BAD_GATEWAY, &error.to_string(), error_path).into_response()
         }
-        Some(Err(e)) => json_error(
-            StatusCode::BAD_GATEWAY,
-            &e.to_string(),
-            &format!("/v4/plugins/{plugin}/{subpath}"),
-        )
-        .into_response(),
-        None => json_error(
-            StatusCode::NOT_FOUND,
-            "Plugin not found.",
-            &format!("/v4/plugins/{plugin}/{subpath}"),
-        )
-        .into_response(),
+        None => json_error(StatusCode::NOT_FOUND, "Plugin not found.", error_path).into_response(),
     }
+}
+
+fn plugin_http_response(resp: cantus_plugin_api::proto::HttpResponse) -> Response {
+    let status = u16::try_from(resp.status)
+        .ok()
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .unwrap_or(StatusCode::OK);
+    let mut response = Response::new(Body::from(resp.body));
+    *response.status_mut() = status;
+    for (name, value) in resp.headers {
+        let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        ) else {
+            continue;
+        };
+        response.headers_mut().append(name, value);
+    }
+    response
 }
 
 fn append_plugin_metrics(out: &mut String, statuses: &[PluginRuntimeStatus]) {

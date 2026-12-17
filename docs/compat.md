@@ -150,8 +150,9 @@ the `/v4/loadsearch` or `/v4/lyrics` routes respectively. Both default to
 
 Cantus plugins speak a single protocol version, `1`, over newline-delimited
 JSON on stdin/stdout. Handshake declares typed `capabilities`
-(`routeplanner`, `http_proxy`, `mirrors`), `roles` (`service`), and `limits`
-(`max_inflight`, `max_response_bytes`); errors are `{"code","message"}` objects;
+(`routeplanner`, `http_proxy`, `mirrors`), `roles` (`service`), `limits`
+(`max_inflight`, `max_response_bytes`), and optional root HTTP `routes`; errors
+are `{"code","message"}` objects;
 every response carries the request `id`; timed-out calls are cancelled and late
 replies are dropped. A plugin that declares a different version is rejected at
 handshake with the declared and expected versions in the main log. The manifest
@@ -167,7 +168,11 @@ Caller access is configured per provider with `allowCallers` (default `["*"]`)
 and `maxRequestBytes` (default 8 MiB) under `[plugins.<name>.host]`. The same
 table controls stream egress: `allowStreamHosts` (default `["*"]`) and
 `denyStreamHosts` (deny wins) are checked before the node fetches an
-`open_stream` URL, and non-HTTP(S) URLs are rejected.
+`open_stream` URL, and non-HTTP(S) URLs are rejected. Plugins can call host
+functions (`sources.load_item`, `sources.load_search`, `sources.load_lyrics`,
+`sources.open_stream`) through a `host_call` notification, and can mount
+authenticated root endpoints declared in handshake `routes` without editing
+core.
 
 ## Not implemented or out of scope
 

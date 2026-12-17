@@ -1,5 +1,8 @@
-use cantus_plugin_host::{Broker, IpcPluginHandle, IpcSourceManager, ServicePolicy};
-use cantus_sources::{PlannerStrategy, RoutePlanner, RoutePlannerConfig, SourceManager};
+use cantus_plugin_host::{Broker, HostBridge, IpcPluginHandle, IpcSourceManager, ServicePolicy};
+use cantus_sources::{
+    LocalAudioSourceManager, PlannerStrategy, RoutePlanner, RoutePlannerConfig, SourceManager,
+    SourceManagerRegistry,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -346,4 +349,77 @@ async fn service_plugins_cannot_call_services() {
     let reply = provider.call_method("relay", json!({})).await.unwrap();
 
     assert_eq!(reply["error"]["code"], json!("service_depth"));
+}
+
+const HOST_CALLER_PLUGIN: &str = r#"
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "handshake":
+        send({"id": rid, "result": {
+            "name": "mock-host-caller", "version": "1.0.0", "source_names": [],
+            "protocol": 1, "limits": {"max_inflight": 4},
+        }})
+    elif method == "relay_host":
+        send({"id": "h:1", "method": "host_call", "params": req.get("params")})
+        reply = json.loads(sys.stdin.readline())
+        send({"id": rid, "result": reply})
+    elif method == "ping":
+        send({"id": rid, "result": "pong"})
+    else:
+        send({"id": rid, "error": {"code": "unknown_method", "message": "unknown"}})
+"#;
+
+#[tokio::test]
+async fn host_call_dispatches_source_functions() {
+    if !python_available() {
+        return;
+    }
+    let host = Arc::new(HostBridge::default());
+    let mut sources = SourceManagerRegistry::new();
+    sources.register(Arc::new(LocalAudioSourceManager));
+    host.set_sources(Arc::new(sources));
+
+    let path = write_script("mock_host_caller.py", HOST_CALLER_PLUGIN);
+    let handle = IpcPluginHandle::spawn_with_broker_and_host(
+        "mock-host-caller",
+        &["python3".to_string(), path.to_string_lossy().to_string()],
+        path.parent().unwrap(),
+        &HashMap::new(),
+        None,
+        None,
+        host,
+    )
+    .await
+    .unwrap();
+
+    let reply = handle
+        .call_method(
+            "relay_host",
+            json!({
+                "function": "sources.load_item",
+                "params": { "identifier": "/nonexistent/cantus-host-call-test.mp3" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["result"]["loadType"], json!("empty"));
+
+    let reply = handle
+        .call_method(
+            "relay_host",
+            json!({ "function": "sources.unknown", "params": {} }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["error"]["code"], json!("unknown_method"));
 }

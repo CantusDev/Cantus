@@ -15,6 +15,10 @@ pub mod proto {
         pub query: String,
         pub headers: HashMap<String, String>,
         pub body: Vec<u8>,
+        /// Path parameters captured by a declared root route, for example
+        /// `/v4/tracks/{id}` fills `id`.
+        #[serde(default)]
+        pub params: HashMap<String, String>,
     }
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -22,6 +26,17 @@ pub mod proto {
         pub status: u32,
         pub headers: HashMap<String, String>,
         pub body: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpRoute {
+        /// Path pattern using `{name}` for one segment and a trailing `{*name}`
+        /// for the remaining path. For example `/v4/loadstream` or
+        /// `/v4/tracks/{id}`.
+        pub path: String,
+        /// Allowed HTTP methods. Empty means every method.
+        #[serde(default)]
+        pub methods: Vec<String>,
     }
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -74,9 +89,45 @@ pub mod proto {
         pub capabilities: Capabilities,
         #[serde(default)]
         pub limits: Limits,
+        /// Root HTTP routes handled through the plugin's `handle_http` method.
+        #[serde(default)]
+        pub routes: Vec<HttpRoute>,
     }
 }
 
 pub use dsp_abi::{CANTUS_DSP_ABI_VERSION, CANTUS_DSP_SYMBOL, CantusDspEntryFn, CantusDspVTable};
 pub use manifest::{PluginManifest, PluginRuntime};
-pub use proto::{Capabilities, HandshakeResponse, Limits};
+pub use proto::{Capabilities, HandshakeResponse, HttpRoute, Limits};
+
+#[cfg(test)]
+mod tests {
+    use super::proto::*;
+
+    #[test]
+    fn handshake_without_routes_keeps_legacy_defaults() {
+        let handshake: HandshakeResponse = serde_json::from_value(serde_json::json!({
+            "name": "legacy",
+            "version": "1.0.0",
+            "source_names": ["legacy"],
+        }))
+        .unwrap();
+        assert!(handshake.routes.is_empty());
+        let request: HttpRequest = serde_json::from_value(serde_json::json!({
+            "method": "GET",
+            "path": "/v4/plugins/legacy/health",
+            "query": "",
+            "headers": {},
+            "body": [],
+        }))
+        .unwrap();
+        assert!(request.params.is_empty());
+    }
+
+    #[test]
+    fn route_declaration_parses_defaults() {
+        let route: HttpRoute =
+            serde_json::from_value(serde_json::json!({ "path": "/v4/loadstream" })).unwrap();
+        assert_eq!(route.path, "/v4/loadstream");
+        assert!(route.methods.is_empty());
+    }
+}

@@ -26,10 +26,18 @@ quarantined rather than taking the node down.
 | --- | --- |
 | `PluginEventHandler` | Plugin lifecycle and player events |
 | `AudioFilterExtension` | `pluginFilters` and the DSP plugin ABI |
-| `RestInterceptor`, custom Spring controllers | Plugin-owned routes via `ANY /v4/plugins/{name}/{path}`; Lavalink routes cannot be intercepted |
+| `RestInterceptor`, custom Spring controllers | Plugin-owned routes via `ANY /v4/plugins/{name}/{path}`, plus declared root routes handled by `handle_http`; core routes cannot be intercepted |
 | `AudioPluginInfoModifier` | Plugin load results carry `pluginInfo`; cross-source modification is not part of the out-of-process model |
 | `AudioSourceManager`, `MediaContainerProbe` | Cantus source managers |
 | Cross-plugin services (shared JS runtime, cipher solver) | Host service broker: `roles: ["service"]` plus `call_service` |
+
+Plugins can also declare root HTTP routes (`routes` in the handshake) so new
+node endpoints do not have to be hard-coded in core. Root routes share the
+normal auth middleware, support captured path parameters, and are buffered
+through `handle_http`; they cannot shadow core routes or stream raw audio.
+Small plugins can delegate work back to the node with `host_call` functions such
+as `sources.load_item`, `sources.load_search`, `sources.load_lyrics`, and
+`sources.open_stream` instead of reimplementing source logic.
 
 Services are out-of-process too. A plugin declares `roles: ["service"]` in its
 handshake and is registered by name; other plugins call it through the host

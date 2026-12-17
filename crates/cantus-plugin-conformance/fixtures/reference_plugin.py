@@ -25,6 +25,9 @@ def handle(request):
                 "protocol": 1,
                 "capabilities": {"routeplanner": True, "http_proxy": False},
                 "limits": {"max_inflight": 8, "max_response_bytes": 8388608},
+                "routes": [
+                    {"path": "/v4/conformance-root/{name}", "methods": ["GET"]},
+                ],
             },
         )
         send({"method": "log", "params": {"level": "info", "message": "reference ready"}})

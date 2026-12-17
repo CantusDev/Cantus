@@ -1,6 +1,8 @@
+use crate::host_bridge::{HostBridge, parse_timeout};
 use crate::ipc_client::StreamPolicy;
 use crate::ipc_client::{BoundHttp, PluginHostError, PluginRuntimeStatus};
 use crate::plugin_log::{PluginLevel, PluginLogSink, raw_log_path};
+use crate::plugin_routes::{normalize_routes, route_summary};
 use crate::stream_resolver::{ensure_load_result_encoded, resolve_open_stream};
 use async_trait::async_trait;
 use cantus_plugin_api::PLUGIN_PROTOCOL_VERSION;
@@ -21,6 +23,8 @@ use wasmi::{Caller, Engine, Instance, Linker, Module, Store};
 struct WasmState {
     http: reqwest::Client,
     log: Arc<Mutex<PluginLogSink>>,
+    host: Arc<HostBridge>,
+    plugin_name: String,
 }
 
 /// Handle to a sandboxed WebAssembly plugin using the same JSON-RPC methods as IPC plugins.
@@ -45,6 +49,66 @@ const fn unpack_ptr_len(packed: i64) -> (usize, usize) {
     let ptr = (raw >> 32) as u32 as usize;
     let len = (raw & 0xFFFF_FFFF) as u32 as usize;
     (ptr, len)
+}
+
+fn write_guest_json(caller: &mut Caller<'_, WasmState>, value: &Value) -> i64 {
+    let Ok(resp_bytes) = serde_json::to_vec(value) else {
+        return 0;
+    };
+    let Some(mem) = caller
+        .get_export("memory")
+        .and_then(wasmi::Extern::into_memory)
+    else {
+        return 0;
+    };
+    let Some(alloc) = caller
+        .get_export("alloc")
+        .and_then(wasmi::Extern::into_func)
+        .and_then(|f| f.typed::<i32, i32>(&*caller).ok())
+    else {
+        return 0;
+    };
+    let Ok(resp_len) = i32::try_from(resp_bytes.len()) else {
+        return 0;
+    };
+    let Ok(resp_ptr) = alloc.call(&mut *caller, resp_len) else {
+        return 0;
+    };
+    let Ok(resp_ptr_usize) = usize::try_from(resp_ptr) else {
+        return 0;
+    };
+    if mem
+        .write(&mut *caller, resp_ptr_usize, &resp_bytes)
+        .is_err()
+    {
+        return 0;
+    }
+    pack_ptr_len(resp_ptr, resp_len)
+}
+
+fn perform_host_call(host: &HostBridge, plugin_name: &str, req: &Value) -> Value {
+    let function = req.get("function").and_then(Value::as_str).unwrap_or("");
+    if function.is_empty() {
+        return json!({
+            "error": { "code": "invalid_request", "message": "host function name is required" }
+        });
+    }
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+    let timeout = parse_timeout(req);
+    let result = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(timeout, host.call(plugin_name, function, params)).await
+        })
+    });
+    match result {
+        Ok(Ok(value)) => json!({ "result": value }),
+        Ok(Err(error)) => json!({
+            "error": { "code": error.code, "message": error.message }
+        }),
+        Err(_) => json!({
+            "error": { "code": "internal", "message": format!("host function `{function}` timed out") }
+        }),
+    }
 }
 
 fn write_guest_bytes(
@@ -147,6 +211,83 @@ fn register_log_import(linker: &mut Linker<WasmState>) -> Result<(), PluginHostE
     Ok(())
 }
 
+fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginHostError> {
+    let mut linker = Linker::<WasmState>::new(engine);
+    register_http_import(&mut linker)?;
+    register_host_call_import(&mut linker)?;
+    register_log_import(&mut linker)?;
+    Ok(linker)
+}
+
+fn register_http_import(linker: &mut Linker<WasmState>) -> Result<(), PluginHostError> {
+    linker
+        .func_wrap(
+            "env",
+            "http_request",
+            |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> i64 {
+                let Some(mem) = caller
+                    .get_export("memory")
+                    .and_then(wasmi::Extern::into_memory)
+                else {
+                    return 0;
+                };
+                let (Ok(ptr_usize), Ok(buf_len)) = (usize::try_from(ptr), usize::try_from(len))
+                else {
+                    return 0;
+                };
+                let mut buf = vec![0u8; buf_len];
+                if mem.read(&caller, ptr_usize, &mut buf).is_err() {
+                    return 0;
+                }
+                let resp_val = match serde_json::from_slice::<Value>(&buf) {
+                    Ok(req_val) => perform_host_http(&caller.data().http, &req_val),
+                    Err(e) => json!({ "error": format!("invalid json: {e}") }),
+                };
+                write_guest_json(&mut caller, &resp_val)
+            },
+        )
+        .map_err(|e| PluginHostError::Plugin(format!("wasm linker error: {e}")))?;
+    Ok(())
+}
+
+fn register_host_call_import(linker: &mut Linker<WasmState>) -> Result<(), PluginHostError> {
+    linker
+        .func_wrap(
+            "env",
+            "host_call",
+            |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> i64 {
+                let Some(mem) = caller
+                    .get_export("memory")
+                    .and_then(wasmi::Extern::into_memory)
+                else {
+                    return 0;
+                };
+                let (Ok(ptr_usize), Ok(buf_len)) = (usize::try_from(ptr), usize::try_from(len))
+                else {
+                    return 0;
+                };
+                let mut buf = vec![0u8; buf_len];
+                if mem.read(&caller, ptr_usize, &mut buf).is_err() {
+                    return 0;
+                }
+                let Ok(req_val) = serde_json::from_slice::<Value>(&buf) else {
+                    return write_guest_json(
+                        &mut caller,
+                        &json!({
+                            "error": { "code": "invalid_request", "message": "invalid host_call JSON" }
+                        }),
+                    );
+                };
+                let host = Arc::clone(&caller.data().host);
+                let plugin_name = caller.data().plugin_name.clone();
+                let resp_val = perform_host_call(&host, &plugin_name, &req_val);
+                write_guest_json(&mut caller, &resp_val)
+            },
+        )
+        .map_err(|e| PluginHostError::Plugin(format!("wasm linker error: {e}")))?;
+    Ok(())
+}
+
 impl WasmPluginHandle {
     /// Loads a `.wasm` plugin module and performs the initial `handshake` RPC.
     ///
@@ -156,6 +297,7 @@ impl WasmPluginHandle {
         name: &str,
         wasm_path: &Path,
         plugin_config: Option<&Value>,
+        host: Arc<HostBridge>,
     ) -> Result<Arc<Self>, PluginHostError> {
         let bytes = tokio::fs::read(wasm_path).await?;
         let http = reqwest::Client::new();
@@ -165,61 +307,17 @@ impl WasmPluginHandle {
         let module = Module::new(&engine, &bytes[..])
             .map_err(|e| PluginHostError::Plugin(format!("wasm compile error: {e}")))?;
 
-        let mut linker = Linker::<WasmState>::new(&engine);
-        linker
-            .func_wrap(
-                "env",
-                "http_request",
-                |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> i64 {
-                    let Some(mem) = caller
-                        .get_export("memory")
-                        .and_then(wasmi::Extern::into_memory)
-                    else {
-                        return 0;
-                    };
-                    let Ok(buf_len) = usize::try_from(len) else {
-                        return 0;
-                    };
-                    let Ok(ptr_usize) = usize::try_from(ptr) else {
-                        return 0;
-                    };
-                    let mut buf = vec![0u8; buf_len];
-                    if mem.read(&caller, ptr_usize, &mut buf).is_err() {
-                        return 0;
-                    }
-                    let resp_val = match serde_json::from_slice::<Value>(&buf) {
-                        Ok(req_val) => perform_host_http(&caller.data().http, &req_val),
-                        Err(e) => json!({ "error": format!("invalid json: {e}") }),
-                    };
-                    let Ok(resp_bytes) = serde_json::to_vec(&resp_val) else {
-                        return 0;
-                    };
-                    let Some(alloc) = caller
-                        .get_export("alloc")
-                        .and_then(wasmi::Extern::into_func)
-                        .and_then(|f| f.typed::<i32, i32>(&caller).ok())
-                    else {
-                        return 0;
-                    };
-                    let Ok(resp_len) = i32::try_from(resp_bytes.len()) else {
-                        return 0;
-                    };
-                    let Ok(resp_ptr) = alloc.call(&mut caller, resp_len) else {
-                        return 0;
-                    };
-                    let Ok(resp_ptr_usize) = usize::try_from(resp_ptr) else {
-                        return 0;
-                    };
-                    if mem.write(&mut caller, resp_ptr_usize, &resp_bytes).is_err() {
-                        return 0;
-                    }
-                    pack_ptr_len(resp_ptr, resp_len)
-                },
-            )
-            .map_err(|e| PluginHostError::Plugin(format!("wasm linker error: {e}")))?;
-        register_log_import(&mut linker)?;
+        let linker = build_linker(&engine)?;
 
-        let mut store = Store::new(&engine, WasmState { http, log });
+        let mut store = Store::new(
+            &engine,
+            WasmState {
+                http,
+                log,
+                host,
+                plugin_name: name.to_string(),
+            },
+        );
         let instance = linker
             .instantiate_and_start(&mut store, &module)
             .map_err(|e| PluginHostError::Plugin(format!("wasm instantiate error: {e}")))?;
@@ -229,7 +327,8 @@ impl WasmPluginHandle {
             "params": { "protocol": PLUGIN_PROTOCOL_VERSION, "config": plugin_config.cloned().unwrap_or(Value::Null) }
         });
         let resp = Self::rpc_call_inner(&mut store, instance, &handshake_req)?;
-        let handshake: HandshakeResponse = serde_json::from_value(resp)?;
+        let mut handshake: HandshakeResponse = serde_json::from_value(resp)?;
+        normalize_routes(name, &mut handshake.routes);
         if handshake.protocol != Some(PLUGIN_PROTOCOL_VERSION) {
             return Err(PluginHostError::Plugin(format!(
                 "wasm plugin declares protocol {:?}, expected {PLUGIN_PROTOCOL_VERSION}",
@@ -308,6 +407,7 @@ impl WasmPluginHandle {
             rpc_errors: 0,
             last_error: None,
             route_planner: false,
+            routes: route_summary(&self.handshake.routes),
         }
     }
 

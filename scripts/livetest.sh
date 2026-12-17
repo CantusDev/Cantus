@@ -109,6 +109,13 @@ grep -q "reference ready" <<<"$LOGS" || fail "structured log notification was no
 BODY="$(curl -fsS -H "Authorization: $PASSWORD" "$BASE/v4/plugins/conformance-reference/health")"
 [[ "$BODY" == "ok" ]] || fail "plugin HTTP proxy returned '$BODY'"
 
+ROOT_CODE="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v4/conformance-root/demo")"
+[[ "$ROOT_CODE" == "401" ]] || fail "unauthenticated plugin root route returned $ROOT_CODE"
+ROOT_BODY="$(curl -fsS -H "Authorization: $PASSWORD" "$BASE/v4/conformance-root/demo")"
+[[ "$ROOT_BODY" == "ok" ]] || fail "plugin root route returned '$ROOT_BODY'"
+ROOT_METHOD="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: $PASSWORD" "$BASE/v4/conformance-root/demo")"
+[[ "$ROOT_METHOD" == "405" ]] || fail "plugin root route wrong method returned $ROOT_METHOD"
+
 METRICS="$(curl -fsS "$BASE/metrics")"
 grep -q 'cantus_plugin_up{plugin="conformance-reference"} 1' <<<"$METRICS" || fail "plugin metric missing: $METRICS"
 grep -q 'lavalink_sessions_total' <<<"$METRICS" || fail "session metric missing: $METRICS"
@@ -131,4 +138,4 @@ grep -q "0 failed" "$TMP/conformance.out" || {
 kill -0 "$PID" 2>/dev/null || fail "server exited during the livetest"
 
 echo "LIVETEST PASS"
-echo "  status, logs, proxy, metrics, main log, raw log, and plugin conformance"
+echo "  status, logs, proxy, root routes, metrics, main log, raw log, and plugin conformance"

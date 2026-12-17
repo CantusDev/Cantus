@@ -1,4 +1,6 @@
+use crate::host_bridge::{HostBridge, parse_timeout};
 use crate::plugin_log::{PluginLevel, PluginLogSink, max_line_bytes, raw_log_path};
+use crate::plugin_routes::{normalize_routes, route_summary};
 use crate::stream_resolver::{ensure_load_result_encoded, resolve_open_stream};
 use async_trait::async_trait;
 use cantus_plugin_api::PLUGIN_PROTOCOL_VERSION;
@@ -60,6 +62,7 @@ pub struct PluginRuntimeStatus {
     pub rpc_errors: u64,
     pub last_error: Option<String>,
     pub route_planner: bool,
+    pub routes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +102,7 @@ struct ConnectionShared {
     plugin_name: String,
     roles: Vec<String>,
     broker: Option<Arc<Broker>>,
+    host: Arc<HostBridge>,
     writer: mpsc::UnboundedSender<String>,
     outbound: Arc<Semaphore>,
 }
@@ -573,6 +577,7 @@ pub struct IpcPluginHandle {
     rpc_errors: AtomicU64,
     warned_unbound: AtomicBool,
     broker: Option<Arc<Broker>>,
+    host: Arc<HostBridge>,
 }
 
 #[derive(Default)]
@@ -744,6 +749,49 @@ fn spawn_stdout_reader(
     });
 }
 
+fn handle_host_call(shared: &Arc<ConnectionShared>, value: &Value) {
+    let id = value.get("id").cloned();
+    let params = value.get("params").cloned().unwrap_or(Value::Null);
+    let function = params
+        .get("function")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if function.is_empty() {
+        fail_service(
+            &shared.writer,
+            id.as_ref(),
+            "invalid_request",
+            "host function name is required",
+        );
+        return;
+    }
+    let call_params = params.get("params").cloned().unwrap_or(Value::Null);
+    let timeout = parse_timeout(&params);
+    let host = Arc::clone(&shared.host);
+    let caller = shared.plugin_name.clone();
+    let writer = shared.writer.clone();
+    let outbound = Arc::clone(&shared.outbound);
+    tokio::spawn(async move {
+        let Ok(_permit) = outbound.try_acquire_owned() else {
+            fail_service(
+                &writer,
+                id.as_ref(),
+                "service_busy",
+                "too many pending plugin calls",
+            );
+            return;
+        };
+        let result =
+            match tokio::time::timeout(timeout, host.call(&caller, &function, call_params)).await {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(error)) => Err((error.code, error.message)),
+                Err(_) => Err(("internal", format!("host function `{function}` timed out"))),
+            };
+        send_service_line(&writer, id.as_ref(), result);
+    });
+}
+
 fn error_message(error: &Value) -> String {
     if let Some(message) = error.get("message").and_then(Value::as_str) {
         return error
@@ -796,6 +844,8 @@ fn handle_stdout_line(line: &str, shared: &Arc<ConnectionShared>, log: &Arc<Mute
                     "this host does not provide a service broker",
                 );
             }
+        } else if method == "host_call" {
+            handle_host_call(shared, &value);
         } else {
             log.lock()
                 .stdout_line(&format!("unexpected notification method: {method}"));
@@ -925,6 +975,31 @@ impl IpcPluginHandle {
         plugin_config: Option<&Value>,
         broker: Option<Arc<Broker>>,
     ) -> Result<Arc<Self>, PluginHostError> {
+        Self::spawn_with_broker_and_host(
+            name,
+            command,
+            working_dir,
+            env,
+            plugin_config,
+            broker,
+            Arc::new(HostBridge::default()),
+        )
+        .await
+    }
+
+    /// Spawns an out-of-process IPC plugin with a service broker and host function bridge.
+    ///
+    /// # Errors
+    /// Returns [`PluginHostError`] if spawning the child process or the handshake RPC fails.
+    pub async fn spawn_with_broker_and_host(
+        name: &str,
+        command: &[String],
+        working_dir: &Path,
+        env: &HashMap<String, String>,
+        plugin_config: Option<&Value>,
+        broker: Option<Arc<Broker>>,
+        host: Arc<HostBridge>,
+    ) -> Result<Arc<Self>, PluginHostError> {
         let (program, args) = command
             .split_first()
             .ok_or_else(|| PluginHostError::Plugin("empty plugin command".into()))?;
@@ -938,14 +1013,22 @@ impl IpcPluginHandle {
         };
         let config = plugin_config.cloned();
         let tail = Arc::new(Mutex::new(VecDeque::with_capacity(TAIL_LINES)));
-        let (connection, handshake) =
-            connect(name, &spec, config.clone(), tail.clone(), broker.clone()).await?;
+        let (connection, handshake) = connect(
+            name,
+            &spec,
+            config.clone(),
+            tail.clone(),
+            broker.clone(),
+            Arc::clone(&host),
+        )
+        .await?;
         let handle = Arc::new(Self {
             name: name.to_string(),
             handshake,
             spec,
             config: Mutex::new(config),
             broker,
+            host,
             connection: RwLock::new(Some(connection)),
             tail,
             health: Mutex::new(Health {
@@ -1028,6 +1111,7 @@ impl IpcPluginHandle {
             config,
             Arc::clone(&self.tail),
             self.broker.clone(),
+            Arc::clone(&self.host),
         )
         .await?;
         let old = self.connection.write().take();
@@ -1230,6 +1314,7 @@ impl IpcPluginHandle {
             rpc_errors: self.rpc_errors.load(Ordering::Relaxed),
             last_error: health.last_error.clone(),
             route_planner: self.supports_route_planner(),
+            routes: route_summary(&self.handshake.routes),
         }
     }
 
@@ -1245,12 +1330,14 @@ async fn connect(
     config: Option<Value>,
     tail: Arc<Mutex<VecDeque<String>>>,
     broker: Option<Arc<Broker>>,
+    host: Arc<HostBridge>,
 ) -> Result<(Arc<Connection>, HandshakeResponse), PluginHostError> {
     let (child, mut stdin, stdout, stderr, pid) = spawn_process(spec)?;
     spawn_stderr_reader(name, pid, stderr, Arc::clone(&tail));
     let log = Arc::new(Mutex::new(PluginLogSink::new(name, pid, tail)));
     let mut stdout = BufReader::new(stdout);
-    let handshake = perform_handshake(&mut stdin, &mut stdout, &log, config.as_ref()).await?;
+    let mut handshake = perform_handshake(&mut stdin, &mut stdout, &log, config.as_ref()).await?;
+    normalize_routes(name, &mut handshake.routes);
     if handshake.protocol != Some(PLUGIN_PROTOCOL_VERSION) {
         return Err(PluginHostError::Plugin(format!(
             "plugin declares protocol {:?}, expected {PLUGIN_PROTOCOL_VERSION}",
@@ -1286,6 +1373,7 @@ async fn connect(
         plugin_name: name.to_string(),
         roles: handshake.roles.clone(),
         broker,
+        host,
         writer: writer.clone(),
         outbound: Arc::new(Semaphore::new(MAX_PENDING_SERVICE_CALLS)),
     });

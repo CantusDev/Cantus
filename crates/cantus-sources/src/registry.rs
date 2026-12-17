@@ -79,9 +79,18 @@ impl SourceManagerRegistry {
     /// request. Errors from individual providers are logged and skipped; an error is returned only
     /// when no provider produced a result and at least one provider failed.
     pub async fn load_item(&self, identifier: &str) -> LoadResult {
+        self.load_item_excluding(identifier, None).await
+    }
+
+    /// Loads an item while skipping managers owned by `exclude` (a provider/plugin name).
+    /// Used by plugin host functions so a plugin cannot recurse into itself.
+    pub async fn load_item_excluding(&self, identifier: &str, exclude: Option<&str>) -> LoadResult {
         let mut tried_providers: HashSet<&str> = HashSet::new();
         let mut last_error: Option<SourceError> = None;
         for mgr in &self.managers {
+            if is_excluded(mgr, exclude) {
+                continue;
+            }
             if let Some(provider) = mgr.provider_key()
                 && !tried_providers.insert(provider)
             {
@@ -124,9 +133,25 @@ impl SourceManagerRegistry {
         query: &str,
         types: &[SearchType],
     ) -> Result<Option<SearchResult>, SourceError> {
+        self.load_search_excluding(query, types, None).await
+    }
+
+    /// Searches across managers while skipping `exclude` and its shared providers.
+    ///
+    /// # Errors
+    /// Returns [`SourceError`] if no manager produced a result and at least one failed.
+    pub async fn load_search_excluding(
+        &self,
+        query: &str,
+        types: &[SearchType],
+        exclude: Option<&str>,
+    ) -> Result<Option<SearchResult>, SourceError> {
         let mut tried_providers: HashSet<&str> = HashSet::new();
         let mut last_error: Option<SourceError> = None;
         for mgr in &self.managers {
+            if is_excluded(mgr, exclude) {
+                continue;
+            }
             if let Some(provider) = mgr.provider_key()
                 && !tried_providers.insert(provider)
             {
@@ -153,7 +178,7 @@ impl SourceManagerRegistry {
             return last_error.map_or(Ok(None), Err);
         }
 
-        match self.load_item(query).await {
+        match self.load_item_excluding(query, exclude).await {
             LoadResult::Search(tracks) if wants_track && !tracks.is_empty() => {
                 Ok(Some(SearchResult {
                     tracks,
@@ -190,16 +215,30 @@ impl SourceManagerRegistry {
         track: &DecodedTrackData,
         skip_track_source: bool,
     ) -> Result<Option<Lyrics>, SourceError> {
+        self.load_lyrics_excluding(track, skip_track_source, None)
+            .await
+    }
+
+    /// Fetches lyrics while skipping `exclude` and its shared providers.
+    ///
+    /// # Errors
+    /// Returns [`SourceError`] if no provider produced lyrics and at least one failed.
+    pub async fn load_lyrics_excluding(
+        &self,
+        track: &DecodedTrackData,
+        skip_track_source: bool,
+        exclude: Option<&str>,
+    ) -> Result<Option<Lyrics>, SourceError> {
         let mut order: Vec<&Arc<dyn SourceManager>> = Vec::with_capacity(self.managers.len());
         if !skip_track_source {
             for mgr in &self.managers {
-                if mgr.source_name() == track.source_name {
+                if mgr.source_name() == track.source_name && !is_excluded(mgr, exclude) {
                     order.push(mgr);
                 }
             }
         }
         for mgr in &self.managers {
-            if mgr.source_name() == track.source_name {
+            if mgr.source_name() == track.source_name || is_excluded(mgr, exclude) {
                 continue;
             }
             order.push(mgr);
@@ -240,13 +279,30 @@ impl SourceManagerRegistry {
         &self,
         track: &DecodedTrackData,
     ) -> Result<OpenedAudioStream, SourceError> {
+        self.open_stream_excluding(track, None).await
+    }
+
+    /// Opens a stream while skipping `exclude` and its shared providers.
+    ///
+    /// # Errors
+    /// Returns [`SourceError::UnknownSource`] if no matching manager remains, or a source-specific
+    /// [`SourceError`] if opening fails.
+    pub async fn open_stream_excluding(
+        &self,
+        track: &DecodedTrackData,
+        exclude: Option<&str>,
+    ) -> Result<OpenedAudioStream, SourceError> {
         for mgr in &self.managers {
-            if mgr.source_name() == track.source_name {
+            if !is_excluded(mgr, exclude) && mgr.source_name() == track.source_name {
                 return mgr.open_stream(track).await;
             }
         }
         Err(SourceError::UnknownSource(track.source_name.clone()))
     }
+}
+
+fn is_excluded(mgr: &Arc<dyn SourceManager>, exclude: Option<&str>) -> bool {
+    exclude.is_some_and(|name| mgr.provider_key() == Some(name) || mgr.source_name() == name)
 }
 
 #[cfg(test)]
@@ -497,6 +553,60 @@ mod tests {
         );
         assert_eq!(source_calls.load(Ordering::Relaxed), 0);
         assert_eq!(fallback_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn exclusion_skips_plugin_owned_providers() {
+        let (own_item, own_item_calls) =
+            FakeManager::new("youtube", Some("cantus-yt"), Behavior::Item);
+        let (own_search, own_search_calls) =
+            FakeManager::new("youtube", Some("cantus-yt"), Behavior::Search);
+        let (own_lyrics, own_lyrics_calls) =
+            FakeManager::new("youtube", Some("cantus-yt"), Behavior::Lyrics("own lyrics"));
+        let (other, other_calls) = FakeManager::new(
+            "lyrics",
+            Some("cantus-lyrics"),
+            Behavior::Lyrics("other lyrics"),
+        );
+
+        let mut registry = SourceManagerRegistry::new();
+        registry.register(own_item);
+        registry.register(own_search);
+        registry.register(own_lyrics);
+        registry.register(other);
+
+        let result = registry
+            .load_item_excluding("ytsearch:test", Some("cantus-yt"))
+            .await;
+        assert!(matches!(result, LoadResult::Empty(_)));
+        assert_eq!(own_item_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(own_search_calls.load(Ordering::Relaxed), 0);
+
+        let result = registry
+            .load_search_excluding("test", &[], Some("cantus-yt"))
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(own_search_calls.load(Ordering::Relaxed), 0);
+
+        let other_calls_before = other_calls.load(Ordering::Relaxed);
+        let result = registry
+            .load_lyrics_excluding(&track("youtube"), false, Some("cantus-yt"))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.and_then(|l| l.text),
+            Some("other lyrics".to_string())
+        );
+        assert_eq!(own_lyrics_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(other_calls.load(Ordering::Relaxed) - other_calls_before, 1);
+
+        let error = registry
+            .open_stream_excluding(&track("youtube"), Some("cantus-yt"))
+            .await
+            .err()
+            .expect("excluded manager should not open the stream");
+        assert!(matches!(error, SourceError::UnknownSource(_)));
     }
 
     #[tokio::test]
