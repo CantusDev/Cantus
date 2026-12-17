@@ -219,6 +219,9 @@ impl AppConfig {
             ("openmls", "info"),
             ("openmls_memory_storage", "info"),
             ("openmls_traits", "info"),
+            ("davey", "info"),
+            ("tungstenite", "warn"),
+            ("tokio_tungstenite", "warn"),
         ] {
             if !self.target_configured(target) {
                 filter.push(',');
@@ -779,6 +782,9 @@ mod tests {
             "symphonia_bundle_mp3=warn",
             "openmls=info",
             "openmls_memory_storage=info",
+            "davey=info",
+            "tungstenite=warn",
+            "tokio_tungstenite=warn",
         ] {
             assert!(filter.contains(target), "{filter} missing {target}");
         }

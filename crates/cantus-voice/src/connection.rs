@@ -19,7 +19,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 pub struct VoiceConnection {
     guild_id: String,
@@ -301,52 +301,66 @@ fn handle_session_description_op(
     true
 }
 
-fn handle_dave_json_op(
-    dave: &Mutex<DaveManager>,
+async fn handle_dave_json_op(
+    dave: &Arc<Mutex<DaveManager>>,
     out_tx: &mpsc::UnboundedSender<WsMessage>,
     op: u8,
     d: &Value,
 ) {
-    let u16_field =
-        |k: &str| u16::try_from(d.get(k).and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0);
-    match op {
-        11 => {
-            if let Some(ids) = d.get("user_ids").and_then(Value::as_array) {
-                let mut guard = dave.lock();
-                for id in ids {
-                    if let Some(uid) = id.as_str().and_then(|s| s.parse::<u64>().ok()) {
-                        guard.add_user(uid);
+    let dave = Arc::clone(dave);
+    let d = d.clone();
+    let started = Instant::now();
+    let outgoing = match tokio::task::spawn_blocking(move || {
+        let u16_field =
+            |k: &str| u16::try_from(d.get(k).and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0);
+        let mut guard = dave.lock();
+        match op {
+            11 => {
+                if let Some(ids) = d.get("user_ids").and_then(Value::as_array) {
+                    for id in ids {
+                        if let Some(uid) = id.as_str().and_then(|s| s.parse::<u64>().ok()) {
+                            guard.add_user(uid);
+                        }
                     }
                 }
+                Vec::new()
             }
-        }
-        13 => {
-            if let Some(uid) = d
-                .get("user_id")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                dave.lock().remove_user(uid);
+            13 => {
+                if let Some(uid) = d
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    guard.remove_user(uid);
+                }
+                Vec::new()
             }
+            21 => guard
+                .on_prepare_transition(u16_field("transition_id"), u16_field("protocol_version")),
+            22 => {
+                guard.on_execute_transition(u16_field("transition_id"));
+                Vec::new()
+            }
+            24 => {
+                let epoch = d.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+                guard.on_prepare_epoch(epoch, u16_field("protocol_version"))
+            }
+            _ => Vec::new(),
         }
-        21 => {
-            let outgoing = dave
-                .lock()
-                .on_prepare_transition(u16_field("transition_id"), u16_field("protocol_version"));
-            send_dave_outgoing(out_tx, outgoing);
+    })
+    .await
+    {
+        Ok(outgoing) => outgoing,
+        Err(error) => {
+            warn!(op, %error, "DAVE json event worker failed");
+            Vec::new()
         }
-        22 => dave
-            .lock()
-            .on_execute_transition(u16_field("transition_id")),
-        24 => {
-            let epoch = d.get("epoch").and_then(Value::as_u64).unwrap_or(0);
-            let outgoing = dave
-                .lock()
-                .on_prepare_epoch(epoch, u16_field("protocol_version"));
-            send_dave_outgoing(out_tx, outgoing);
-        }
-        _ => {}
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if elapsed_ms >= 100 {
+        warn!(op, elapsed_ms, "DAVE json event processing was slow");
     }
+    send_dave_outgoing(out_tx, outgoing);
 }
 
 type VoiceWsStream =
@@ -505,7 +519,7 @@ async fn handle_text_payload(
             }
         }
         11 | 13 | 21 | 22 | 24 => {
-            handle_dave_json_op(ctx.dave, ctx.out_tx, payload.op, &payload.d);
+            handle_dave_json_op(ctx.dave, ctx.out_tx, payload.op, &payload.d).await;
         }
         _ => {
             debug!(guild_id = %ctx.guild_id, op = payload.op, "received voice gateway op");
@@ -525,9 +539,25 @@ async fn handle_ws_msg(
         Ok(WsMessage::Text(txt)) => handle_text_payload(ctx, ping_ms, st, &txt).await,
         Ok(WsMessage::Binary(bin)) => {
             if bin.len() >= 3 {
-                debug!(guild_id = %ctx.guild_id, op = bin[2], len = bin.len(), "voice binary DAVE frame");
+                trace!(guild_id = %ctx.guild_id, op = bin[2], len = bin.len(), "voice binary DAVE frame");
             }
-            let outgoing = ctx.dave.lock().on_binary_frame(&bin);
+            let dave = Arc::clone(ctx.dave);
+            let started = Instant::now();
+            let outgoing = match tokio::task::spawn_blocking(move || {
+                dave.lock().on_binary_frame(&bin)
+            })
+            .await
+            {
+                Ok(outgoing) => outgoing,
+                Err(error) => {
+                    warn!(guild_id = %ctx.guild_id, %error, "DAVE binary event worker failed");
+                    Vec::new()
+                }
+            };
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if elapsed_ms >= 100 {
+                warn!(guild_id = %ctx.guild_id, elapsed_ms, "DAVE binary event processing was slow");
+            }
             send_dave_outgoing(ctx.out_tx, outgoing);
             true
         }

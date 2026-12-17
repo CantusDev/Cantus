@@ -86,7 +86,9 @@ fn update_speaking(params: &RtpPacerParams, state: &mut PacerState, active: bool
 }
 
 fn frame_payload(params: &RtpPacerParams, state: &mut PacerState, pkt: &[u8]) -> Option<Vec<u8>> {
-    let mut dave = params.dave.lock();
+    // DAVE transitions can hold the manager for a while. Never block the 20 ms
+    // pacing loop behind MLS work; send silence and resume once the key is ready.
+    let mut dave = params.dave.try_lock()?;
     if dave.protocol_version() > 0 && !dave.is_e2ee_active() {
         return None;
     }
