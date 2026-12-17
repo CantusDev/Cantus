@@ -111,7 +111,7 @@ mod tests {
             "source_names": ["legacy"],
         }))
         .unwrap();
-        assert!(handshake.routes.is_empty());
+        assert_eq!(handshake.routes, Vec::new());
         let request: HttpRequest = serde_json::from_value(serde_json::json!({
             "method": "GET",
             "path": "/v4/plugins/legacy/health",
@@ -128,6 +128,6 @@ mod tests {
         let route: HttpRoute =
             serde_json::from_value(serde_json::json!({ "path": "/v4/loadstream" })).unwrap();
         assert_eq!(route.path, "/v4/loadstream");
-        assert!(route.methods.is_empty());
+        assert_eq!(route.methods, Vec::<String>::new());
     }
 }
