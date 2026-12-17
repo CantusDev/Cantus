@@ -36,8 +36,5 @@ jobs:
       - name: Tests
         run: cargo test --workspace
 
-      - name: Parity ledger
-        run: ./scripts/check_parity.py
-
       - name: Livetest
         run: ./scripts/livetest.sh

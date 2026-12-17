@@ -2,7 +2,7 @@
 
 Cantus targets the Lavalink v4 protocol surface. This file tracks what is
 implemented, what is intentionally delegated to plugins, and what is still
-missing. The machine-readable version lives in `docs/parity.json`.
+missing.
 
 ## HTTP API
 
@@ -176,11 +176,11 @@ core.
 
 ## Not implemented or out of scope
 
-The itemized list lives in [`docs/gaps.md`](gaps.md) and the machine-readable
-ledger in [`docs/parity.json`](parity.json). All audited items are done or
-mapped to an equivalent except two partial items: `logging` (`tracing` versus
-logback) and route-planner coverage for built-in source managers. `AudioPluginInfoModifier` is not applicable because Cantus
-plugins return their own complete track/playlist JSON, including `pluginInfo`.
+All audited items are done or mapped to an equivalent except two partial
+items: `logging` (`tracing` versus logback) and route-planner coverage for
+built-in source managers. `AudioPluginInfoModifier` is not applicable because
+Cantus plugins return their own complete track/playlist JSON, including
+`pluginInfo`.
 Unknown configuration keys are ignored, so old audio tuning keys no longer
 appear in the schema or produce startup warnings.
 
