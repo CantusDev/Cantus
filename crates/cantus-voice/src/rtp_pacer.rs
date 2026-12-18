@@ -235,7 +235,6 @@ impl Drop for PacerLease {
 
 pub struct PacerTask {
     handle: tokio::task::JoinHandle<()>,
-    _lease: PacerLease,
 }
 
 impl PacerTask {
@@ -252,11 +251,11 @@ impl Drop for PacerTask {
 
 pub fn spawn_rtp_pacer(params: RtpPacerParams) -> PacerTask {
     let lease = PacerLease::acquire(Arc::clone(&params.player));
-    let handle = tokio::spawn(run_rtp_pacer(params));
-    PacerTask {
-        handle,
-        _lease: lease,
-    }
+    let handle = tokio::spawn(async move {
+        let _lease = lease;
+        run_rtp_pacer(params).await;
+    });
+    PacerTask { handle }
 }
 
 async fn run_rtp_pacer(mut params: RtpPacerParams) {
@@ -279,43 +278,47 @@ async fn run_rtp_pacer(mut params: RtpPacerParams) {
                 }
             }
             _ = interval.tick() => {
-                // DAVE transitions can hold the manager for a while. Never
-                // block the 20 ms pacing loop behind MLS work, and do not take
-                // a decoded frame out of the player until it can be encrypted:
-                // otherwise every stalled tick silently drops 20 ms of music.
-                let payload = {
-                    let dave = params.dave.try_lock();
-                    match dave {
-                        Some(mut dave)
-                            if dave.protocol_version() == 0 || dave.is_e2ee_active() =>
+                // Always consume a decoded frame on every 20ms tick so the
+                // player's position and track-end events follow wall time even
+                // while DAVE has no usable ratchet or its lock is busy. If the
+                // frame cannot be encrypted, it is dropped and replaced with
+                // silence instead of freezing playback.
+                let (maybe_opus, playing) = {
+                    let mut guard = params.player.lock();
+                    (guard.provide_opus_frame(), guard.is_playing())
+                };
+                let payload = match maybe_opus {
+                    Some(pkt) => {
+                        let mut dave = params.dave.try_lock();
+                        let ready = dave.as_deref().is_some_and(|d| {
+                            d.protocol_version() == 0 || d.is_e2ee_active()
+                        });
+                        if ready
+                            && let Some(dave) = dave.as_deref_mut()
                         {
-                            let (maybe_opus, playing) = {
-                                let mut guard = params.player.lock();
-                                (guard.provide_opus_frame(), guard.is_playing())
-                            };
-                            match maybe_opus {
-                                Some(pkt) => frame_payload(&params, &mut state, &mut dave, &pkt)
-                                    .or_else(|| {
-                                        silence_payload(
-                                            &params,
-                                            &mut state,
-                                            playing,
-                                            SilenceKind::DaveWait,
-                                        )
-                                    }),
-                                None => silence_payload(
+                            frame_payload(&params, &mut state, dave, &pkt).or_else(|| {
+                                silence_payload(
                                     &params,
                                     &mut state,
                                     playing,
-                                    SilenceKind::PlayerStarved,
-                                ),
-                            }
-                        }
-                        _ => {
-                            let playing = params.player.lock().is_playing();
-                            silence_payload(&params, &mut state, playing, SilenceKind::DaveWait)
+                                    SilenceKind::DaveWait,
+                                )
+                            })
+                        } else {
+                            silence_payload(
+                                &params,
+                                &mut state,
+                                playing,
+                                SilenceKind::DaveWait,
+                            )
                         }
                     }
+                    None => silence_payload(
+                        &params,
+                        &mut state,
+                        playing,
+                        SilenceKind::PlayerStarved,
+                    ),
                 };
                 if let Some(opus) = payload {
                     send_payload(&params, &mut state, &opus).await;
@@ -326,5 +329,132 @@ async fn run_rtp_pacer(mut params: RtpPacerParams) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::EncryptionMode;
+    use cantus_audio::{AudioPlayer, PlayerEvent, SAMPLE_RATE, open_decoder};
+    use cantus_protocol::{AudioTrackEndReason, Track, TrackInfo};
+    use std::collections::HashMap;
+    use std::io::Cursor;
+    use tokio::sync::mpsc;
+
+    fn make_silence_wav(duration_ms: u32) -> Vec<u8> {
+        let num_samples = usize::try_from(SAMPLE_RATE * duration_ms / 1000).unwrap();
+        let data_size = u32::try_from(num_samples * 2 * 2).unwrap();
+        let mut buf = Vec::with_capacity(44 + usize::try_from(data_size).unwrap());
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_size).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        buf.extend_from_slice(&(SAMPLE_RATE * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        for _ in 0..num_samples {
+            buf.extend_from_slice(&0i16.to_le_bytes());
+            buf.extend_from_slice(&0i16.to_le_bytes());
+        }
+        buf
+    }
+
+    fn test_track(length_ms: i64) -> Track {
+        Track {
+            encoded: "test".into(),
+            info: TrackInfo {
+                identifier: "test".into(),
+                is_seekable: true,
+                author: "Tester".into(),
+                length: length_ms,
+                is_stream: false,
+                position: 0,
+                title: "Silence".into(),
+                uri: None,
+                source_name: "local".into(),
+                artwork_url: None,
+                isrc: None,
+            },
+            plugin_info: serde_json::Map::default(),
+            user_data: serde_json::Map::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pacer_advances_playback_while_dave_cannot_encrypt() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let player = Arc::new(Mutex::new(
+            AudioPlayer::new(
+                "session".into(),
+                "999".into(),
+                Arc::new(HashMap::new()),
+                events_tx,
+                5000,
+                10,
+            )
+            .unwrap(),
+        ));
+        let decoder = open_decoder(
+            Box::new(Cursor::new(make_silence_wav(100))),
+            Some("wav"),
+            None,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        player
+            .lock()
+            .play_decoder(test_track(100), decoder, None, None)
+            .unwrap();
+
+        let mut dave = DaveManager::new(1, 2);
+        assert_eq!(dave.on_prepare_epoch(0, 1), Vec::new());
+
+        assert_eq!(dave.protocol_version(), 1);
+        assert!(!dave.is_e2ee_active());
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .connect(receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = spawn_rtp_pacer(RtpPacerParams {
+            ssrc: 1234,
+            socket: Arc::new(sender),
+            cipher: VoiceCipher::new(EncryptionMode::Aes256GcmRtpSize, &[7u8; 32]).unwrap(),
+            player: Arc::clone(&player),
+            dave: Arc::new(Mutex::new(dave)),
+            speaking_active: Arc::new(AtomicBool::new(false)),
+            ws_out: ws_tx,
+            shutdown_rx,
+        });
+
+        let ended = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events_rx.recv().await {
+                    Some(PlayerEvent::TrackEnd {
+                        reason: AudioTrackEndReason::Finished,
+                        ..
+                    }) => break true,
+                    Some(_) => {}
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ended);
+        assert!(player.lock().current_track().is_none());
+        let _ = shutdown_tx.send(true);
+        task.abort();
     }
 }
