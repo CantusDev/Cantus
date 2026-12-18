@@ -4,8 +4,19 @@ use cantus_sources::{
     HlsMediaSource, HttpRangeSource, OpenedAudioStream, SourceError, SourceManagerRegistry,
 };
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::{Arc, OnceLock};
+
+const MAX_MIRROR_HOPS: usize = 8;
+
+tokio::task_local! {
+    static MIRROR_CHAIN: HashSet<String>;
+}
+
+fn mirror_chain_key(track: &DecodedTrackData) -> String {
+    format!("{}:{}", track.source_name, track.identifier)
+}
 
 fn ensure_track_encoded(track: &mut Track) -> Result<(), SourceError> {
     if !track.encoded.trim().is_empty() {
@@ -219,35 +230,52 @@ pub(crate) async fn resolve_open_stream(
         let registry = mirror_registry
             .get()
             .ok_or_else(|| SourceError::Internal("mirror registry not initialized".into()))?;
-        let queries: Vec<&str> = match mirror_val {
-            Value::String(s) => vec![s.as_str()],
-            Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
-            _ => Vec::new(),
-        };
-        for query in queries {
-            let loaded = Box::pin(registry.load_item(query)).await;
-            let mut candidates = match loaded {
-                LoadResult::Track(t) => vec![t],
-                LoadResult::Search(list)
-                | LoadResult::Playlist(cantus_protocol::Playlist { tracks: list, .. }) => list,
-                LoadResult::Empty(_) | LoadResult::Error(_) => Vec::new(),
-            };
-            if candidates.len() > 1 {
-                candidates.sort_by_key(|c| std::cmp::Reverse(score_mirror_candidate(original, c)));
-            }
-            for t in candidates.into_iter().take(5) {
-                if original.length > 60_000 && t.info.length > 0 && t.info.length < 45_000 {
-                    continue;
-                }
-                let decoded = decoded_from_track(&t)?;
-                if let Ok(stream) = Box::pin(registry.open_stream(&decoded)).await {
-                    return Ok(stream);
-                }
-            }
+        let mut chain = MIRROR_CHAIN
+            .try_with(std::clone::Clone::clone)
+            .unwrap_or_default();
+        if chain.len() >= MAX_MIRROR_HOPS || !chain.insert(mirror_chain_key(original)) {
+            return Err(SourceError::Internal(format!(
+                "mirror resolution loop detected for {}:{}",
+                original.source_name, original.identifier
+            )));
         }
-        return Err(SourceError::Internal(
-            "no mirror provider matched track".into(),
-        ));
+        return MIRROR_CHAIN
+            .scope(chain, async {
+                let queries: Vec<&str> = match mirror_val {
+                    Value::String(s) => vec![s.as_str()],
+                    Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+                    _ => Vec::new(),
+                };
+                for query in queries {
+                    let loaded = Box::pin(registry.load_item(query)).await;
+                    let mut candidates = match loaded {
+                        LoadResult::Track(t) => vec![t],
+                        LoadResult::Search(list)
+                        | LoadResult::Playlist(cantus_protocol::Playlist {
+                            tracks: list, ..
+                        }) => list,
+                        LoadResult::Empty(_) | LoadResult::Error(_) => Vec::new(),
+                    };
+                    if candidates.len() > 1 {
+                        candidates.sort_by_key(|c| {
+                            std::cmp::Reverse(score_mirror_candidate(original, c))
+                        });
+                    }
+                    for t in candidates.into_iter().take(5) {
+                        if original.length > 60_000 && t.info.length > 0 && t.info.length < 45_000 {
+                            continue;
+                        }
+                        let decoded = decoded_from_track(&t)?;
+                        if let Ok(stream) = Box::pin(registry.open_stream(&decoded)).await {
+                            return Ok(stream);
+                        }
+                    }
+                }
+                Err(SourceError::Internal(
+                    "no mirror provider matched track".into(),
+                ))
+            })
+            .await;
     }
     fetch_audio_stream(http, &original.identifier, resp, plugin, stream_policy).await
 }

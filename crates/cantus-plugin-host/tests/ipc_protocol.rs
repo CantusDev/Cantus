@@ -1,4 +1,5 @@
 use cantus_plugin_host::{Broker, HostBridge, IpcPluginHandle, IpcSourceManager, ServicePolicy};
+use cantus_protocol::{DecodedTrackData, LoadResult};
 use cantus_sources::{
     LocalAudioSourceManager, PlannerStrategy, RoutePlanner, RoutePlannerConfig, SourceManager,
     SourceManagerRegistry,
@@ -422,4 +423,91 @@ async fn host_call_dispatches_source_functions() {
         .await
         .unwrap();
     assert_eq!(reply["error"]["code"], json!("unknown_method"));
+}
+
+const MIRROR_LOOP_PLUGIN: &str = r#"
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    if method == "handshake":
+        send({"id": rid, "result": {
+            "name": "mock-loop", "version": "1.0.0", "source_names": ["mock-loop"],
+            "protocol": 1, "limits": {"max_inflight": 4},
+        }})
+    elif method == "ping":
+        send({"id": rid, "result": "pong"})
+    elif method == "load_item":
+        send({"id": rid, "result": {
+            "loadType": "track",
+            "data": {
+                "encoded": "",
+                "info": {
+                    "identifier": "1", "isSeekable": True, "author": "Mock",
+                    "length": 180000, "isStream": False, "position": 0,
+                    "title": "Loop", "uri": "mock://1", "sourceName": "mock-loop",
+                },
+                "pluginInfo": {},
+            },
+        }})
+    elif method == "open_stream":
+        send({"id": rid, "result": {"mirror": ["mock-loop:1"]}})
+    else:
+        send({"id": rid, "error": {"code": "unknown_method", "message": "unknown method"}})
+"#;
+
+#[tokio::test]
+async fn mirror_resolution_stops_when_a_source_loops_back_to_itself() {
+    if !python_available() {
+        return;
+    }
+    let script = write_script("mirror_loop_plugin.py", MIRROR_LOOP_PLUGIN);
+    let handle = IpcPluginHandle::spawn(
+        "mock-loop",
+        &["python3".to_string(), script.to_string_lossy().to_string()],
+        script.parent().unwrap(),
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mirror_registry = Arc::new(OnceLock::new());
+    let manager = Arc::new(IpcSourceManager::new(
+        "mock-loop".to_string(),
+        handle,
+        Arc::new(OnceLock::new()),
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&mirror_registry),
+    ));
+    let mut sources = SourceManagerRegistry::new();
+    sources.register(manager);
+    let sources = Arc::new(sources);
+    assert!(mirror_registry.set(Arc::clone(&sources)).is_ok());
+
+    let loaded = sources.load_item("mock-loop:1").await;
+    let LoadResult::Track(track) = loaded else {
+        panic!("expected a mock track, got {loaded:?}");
+    };
+    let decoded = DecodedTrackData::decode_base64(&track.encoded).unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sources.open_stream(&decoded),
+    )
+    .await
+    .expect("mirror resolution did not stop");
+    match result {
+        Err(error) => assert!(
+            error.to_string().contains("no mirror provider"),
+            "unexpected error: {error}"
+        ),
+        Ok(_) => panic!("mirror loop unexpectedly resolved a stream"),
+    }
 }
