@@ -8,4 +8,6 @@ pub use filters::{DspPluginFactory, FilterChain, PcmFilter};
 pub use format::{
     CHANNELS, FRAME_DURATION_MS, FRAME_SAMPLES, PcmBuffer, SAMPLE_RATE, SILENCE_OPUS_FRAME,
 };
-pub use player::{AudioPlayer, FrameCounters, PlayerEvent, SharedAudioPlayer};
+pub use player::{
+    AudioPlayer, FrameCounters, PlayerEvent, SharedAudioPlayer, spawn_playback_clock,
+};

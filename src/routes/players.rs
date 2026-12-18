@@ -161,7 +161,11 @@ fn apply_player_sync_updates(
         gp.audio.lock().set_filters(filters.clone());
     }
     if let Omissible::Present(ref voice) = body.voice {
-        let same_voice = gp.voice_state == *voice && gp.voice_conn.is_some();
+        let same_voice = gp.voice_state == *voice
+            && gp
+                .voice_conn
+                .as_ref()
+                .is_some_and(VoiceConnection::is_active);
         tracing::debug!(
             guild_id = %guild_id,
             endpoint = %voice.endpoint,

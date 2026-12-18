@@ -216,7 +216,50 @@ fn report_stats(params: &RtpPacerParams, state: &mut PacerState) {
     );
 }
 
-pub async fn run_rtp_pacer(mut params: RtpPacerParams) {
+struct PacerLease {
+    player: SharedAudioPlayer,
+}
+
+impl PacerLease {
+    fn acquire(player: SharedAudioPlayer) -> Self {
+        player.lock().pacer_attached();
+        Self { player }
+    }
+}
+
+impl Drop for PacerLease {
+    fn drop(&mut self) {
+        self.player.lock().pacer_detached();
+    }
+}
+
+pub struct PacerTask {
+    handle: tokio::task::JoinHandle<()>,
+    _lease: PacerLease,
+}
+
+impl PacerTask {
+    pub fn abort(self) {
+        self.handle.abort();
+    }
+}
+
+impl Drop for PacerTask {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+pub fn spawn_rtp_pacer(params: RtpPacerParams) -> PacerTask {
+    let lease = PacerLease::acquire(Arc::clone(&params.player));
+    let handle = tokio::spawn(run_rtp_pacer(params));
+    PacerTask {
+        handle,
+        _lease: lease,
+    }
+}
+
+async fn run_rtp_pacer(mut params: RtpPacerParams) {
     let mut state = PacerState::new();
     let mut interval = tokio::time::interval(Duration::from_millis(FRAME_DURATION_MS));
     // Media pacing has to catch up, never skip: a tick that lands more than 20ms

@@ -348,7 +348,9 @@ impl AppState {
             self.config.lavalink.server.opus_encoding_quality,
         )
         .map_err(|e| e.to_string())?;
-        Ok(Arc::new(Mutex::new(player)))
+        let player = Arc::new(Mutex::new(player));
+        cantus_audio::spawn_playback_clock(&player);
+        Ok(player)
     }
 }
 

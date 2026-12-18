@@ -5,7 +5,7 @@ use crate::dave::{DaveManager, DaveOutgoing};
 use crate::gateway::{
     GatewayPayload, HelloData, IdentifyData, ReadyData, SessionDescriptionData, VoiceEvent,
 };
-use crate::rtp_pacer::{RtpPacerParams, run_rtp_pacer};
+use crate::rtp_pacer::{PacerTask, RtpPacerParams, spawn_rtp_pacer};
 use cantus_audio::SharedAudioPlayer;
 use cantus_protocol::VoiceState;
 use futures_util::{SinkExt, StreamExt};
@@ -24,6 +24,7 @@ use tracing::{debug, error, info, trace, warn};
 pub struct VoiceConnection {
     guild_id: String,
     connected: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
     ping_ms: Arc<AtomicI64>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -38,10 +39,12 @@ impl VoiceConnection {
         events_tx: mpsc::UnboundedSender<VoiceEvent>,
     ) -> Self {
         let connected = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
         let ping_ms = Arc::new(AtomicI64::new(-1));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let conn_flag = Arc::clone(&connected);
+        let active_flag = Arc::clone(&active);
         let ping_ref = Arc::clone(&ping_ms);
         let gid = guild_id.clone();
 
@@ -54,6 +57,7 @@ impl VoiceConnection {
                 player,
                 events_tx,
                 connected: conn_flag,
+                active: active_flag,
                 ping_ms: ping_ref,
                 shutdown_rx,
             })
@@ -63,6 +67,7 @@ impl VoiceConnection {
         Self {
             guild_id,
             connected,
+            active,
             ping_ms,
             shutdown_tx,
         }
@@ -78,6 +83,12 @@ impl VoiceConnection {
         self.connected.load(Ordering::Relaxed)
     }
 
+    /// Whether this connection's voice session is still alive (including handshaking).
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
     #[must_use]
     pub fn ping_ms(&self) -> i64 {
         self.ping_ms.load(Ordering::Relaxed)
@@ -86,6 +97,7 @@ impl VoiceConnection {
     pub fn disconnect(&self) {
         let _ = self.shutdown_tx.send(true);
         self.connected.store(false, Ordering::Relaxed);
+        self.active.store(false, Ordering::Relaxed);
     }
 }
 
@@ -255,7 +267,7 @@ fn handle_session_description_op(
     negotiated_mode: Option<EncryptionMode>,
     udp_socket: Option<&Arc<UdpSocket>>,
     ready_ssrc: u32,
-    sender_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    sender_handle: &mut Option<PacerTask>,
 ) -> bool {
     let (Some(mode), Some(sock)) = (negotiated_mode, udp_socket.cloned()) else {
         warn!(guild_id = %ctx.guild_id, "received OP 4 before OP 2 Ready");
@@ -285,10 +297,7 @@ fn handle_session_description_op(
         let _ = ctx.out_tx.send(WsMessage::Text(msg.to_string().into()));
     }
 
-    if let Some(h) = sender_handle.take() {
-        h.abort();
-    }
-    *sender_handle = Some(tokio::spawn(run_rtp_pacer(RtpPacerParams {
+    let next = spawn_rtp_pacer(RtpPacerParams {
         ssrc: ready_ssrc,
         socket: sock,
         cipher,
@@ -297,7 +306,10 @@ fn handle_session_description_op(
         speaking_active: Arc::clone(ctx.speaking_active),
         ws_out: ctx.out_tx.clone(),
         shutdown_rx: ctx.shutdown_rx.clone(),
-    })));
+    });
+    if let Some(old) = sender_handle.replace(next) {
+        old.abort();
+    }
     true
 }
 
@@ -444,7 +456,7 @@ struct VoiceSessionState {
     negotiated_mode: Option<EncryptionMode>,
     ready_ssrc: u32,
     udp_socket: Option<Arc<UdpSocket>>,
-    sender_handle: Option<tokio::task::JoinHandle<()>>,
+    sender_handle: Option<PacerTask>,
     hb_timer: tokio::time::Interval,
 }
 
@@ -612,11 +624,37 @@ struct VoiceSessionConfig {
     player: SharedAudioPlayer,
     events_tx: mpsc::UnboundedSender<VoiceEvent>,
     connected: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
     ping_ms: Arc<AtomicI64>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
+struct VoiceSessionGuard {
+    connected: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    ping_ms: Arc<AtomicI64>,
+}
+
+impl VoiceSessionGuard {
+    fn new(config: &VoiceSessionConfig) -> Self {
+        Self {
+            connected: Arc::clone(&config.connected),
+            active: Arc::clone(&config.active),
+            ping_ms: Arc::clone(&config.ping_ms),
+        }
+    }
+}
+
+impl Drop for VoiceSessionGuard {
+    fn drop(&mut self) {
+        self.connected.store(false, Ordering::Relaxed);
+        self.active.store(false, Ordering::Relaxed);
+        self.ping_ms.store(-1, Ordering::Relaxed);
+    }
+}
+
 async fn run_voice_session(config: VoiceSessionConfig) {
+    let _guard = VoiceSessionGuard::new(&config);
     let mut shutdown_rx = config.shutdown_rx;
     let Some(ws_stream) = connect_and_identify(
         &config.session_id,
@@ -715,7 +753,6 @@ async fn run_voice_session(config: VoiceSessionConfig) {
         }
     }
 
-    config.connected.store(false, Ordering::Relaxed);
     if let Some(h) = st.sender_handle {
         h.abort();
     }

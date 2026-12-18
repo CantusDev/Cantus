@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use symphonia::core::io::MediaSource;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 const DECODE_AHEAD_FRAMES: usize = 250;
 const FIRST_FRAME_WAIT_MS: u64 = 5;
@@ -115,6 +115,8 @@ pub struct AudioPlayer {
     stuck_threshold_ms: u64,
     opus_encoding_quality: u8,
     loss: AudioLossCounter,
+    pacer_count: usize,
+    clock_notify: Arc<Notify>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -218,6 +220,8 @@ impl AudioPlayer {
             stuck_threshold_ms: track_stuck_threshold_ms,
             opus_encoding_quality,
             loss: AudioLossCounter::default(),
+            pacer_count: 0,
+            clock_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -304,6 +308,7 @@ impl AudioPlayer {
             end_time_ms,
             epoch: 1,
         });
+        self.clock_notify.notify_one();
         Ok(())
     }
 
@@ -317,6 +322,7 @@ impl AudioPlayer {
                 track: positioned_track(&prev),
                 reason: AudioTrackEndReason::Stopped,
             });
+            self.clock_notify.notify_one();
         }
     }
 
@@ -330,6 +336,27 @@ impl AudioPlayer {
             self.loss.on_start();
         }
         self.paused = paused;
+        self.clock_notify.notify_one();
+    }
+
+    pub fn pacer_attached(&mut self) {
+        self.pacer_count = self.pacer_count.saturating_add(1);
+        self.clock_notify.notify_one();
+    }
+
+    pub fn pacer_detached(&mut self) {
+        self.pacer_count = self.pacer_count.saturating_sub(1);
+        self.clock_notify.notify_one();
+    }
+
+    #[must_use]
+    pub const fn has_pacer(&self) -> bool {
+        self.pacer_count > 0
+    }
+
+    #[must_use]
+    pub fn clock_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.clock_notify)
     }
 
     #[must_use]
@@ -761,6 +788,55 @@ fn decode_worker(
             }
         }
     }
+}
+
+const OFFLINE_CLOCK_POLL: Duration = Duration::from_millis(500);
+
+/// Keeps an active track advancing in real time while no RTP pacer is attached.
+///
+/// The voice pacer normally pulls one frame every 20ms. When the voice connection
+/// is absent or reconnecting, this driver drains and discards frames at the same
+/// cadence so playback position and track-end events stay aligned with wall time.
+pub fn spawn_playback_clock(player: &SharedAudioPlayer) {
+    let weak = Arc::downgrade(player);
+    let notify = player.lock().clock_notify();
+    tokio::spawn(async move {
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let Some(player) = weak.upgrade() else {
+                break;
+            };
+            let now = tokio::time::Instant::now();
+            let driving = {
+                let mut guard = player.lock();
+                let eligible = !guard.paused && guard.active.is_some() && !guard.has_pacer();
+                if eligible && deadline.is_none_or(|d| now >= d) {
+                    let _ = guard.provide_opus_frame();
+                    let base = deadline.unwrap_or(now);
+                    deadline = Some(base + Duration::from_millis(FRAME_DURATION_MS));
+                }
+                let driving = !guard.paused && guard.active.is_some() && !guard.has_pacer();
+                if !driving {
+                    deadline = None;
+                }
+                drop(guard);
+                driving
+            };
+            drop(player);
+            if driving {
+                let next = deadline.unwrap_or(now);
+                tokio::select! {
+                    () = tokio::time::sleep_until(next) => {}
+                    () = notify.notified() => {}
+                }
+            } else {
+                tokio::select! {
+                    () = notify.notified() => {}
+                    () = tokio::time::sleep(OFFLINE_CLOCK_POLL) => {}
+                }
+            }
+        }
+    });
 }
 
 pub type SharedAudioPlayer = Arc<Mutex<AudioPlayer>>;

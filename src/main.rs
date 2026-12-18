@@ -174,17 +174,6 @@ fn spawn_background_tasks(
                         ev_state.send_player_update(&session_id, &guild_id);
                     }
                     VoiceEvent::WebSocketClosed { session_id, guild_id, code, reason, by_remote } => {
-                        {
-                            let sessions = ev_state.sessions.read();
-                            if let Some(sess) = sessions.get(&session_id) {
-                                let mut guard = sess.lock();
-                                if let Some(gp) = guard.players.get_mut(&guild_id)
-                                    && gp.voice_conn.as_ref().is_some_and(|c| !c.is_connected())
-                                {
-                                    gp.voice_conn = None;
-                                }
-                            }
-                        }
                         ev_state.send_player_update(&session_id, &guild_id);
                         ev_state.send_player_event(&session_id, EmittedEvent::WebSocketClosed { guild_id, code, reason, by_remote });
                     }

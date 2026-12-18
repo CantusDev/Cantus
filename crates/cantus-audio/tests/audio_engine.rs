@@ -2,6 +2,7 @@ use cantus_audio::decoder::OpusFrameEncoder;
 use cantus_audio::filters::FilterChain;
 use cantus_audio::format::{FRAME_SAMPLES, PcmBuffer, SAMPLE_RATE};
 use cantus_audio::{AudioPlayer, PlayerEvent, SymphoniaDecoder};
+use cantus_audio::{SharedAudioPlayer, spawn_playback_clock};
 use cantus_protocol::{
     AudioTrackEndReason, Band, ChannelMix, Distortion, Filters, Karaoke, LowPass, Omissible,
     Rotation, Timescale, Track, TrackInfo, Tremolo, Vibrato,
@@ -9,6 +10,7 @@ use cantus_protocol::{
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 fn make_sine_wav(freq_hz: u32, duration_ms: u32) -> Vec<u8> {
@@ -284,6 +286,120 @@ fn volume_update_after_worker_eof_finishes_cleanly() {
     player.set_volume(80);
     let frames = drain_player(&mut player, 100);
     assert_eq!(frames, 3);
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        PlayerEvent::TrackEnd {
+            reason: AudioTrackEndReason::Finished,
+            ..
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::TrackException { .. }))
+    );
+}
+
+#[tokio::test]
+async fn playback_clock_advances_without_voice_and_yields_to_pacer() {
+    let wav = make_sine_wav(440, 2000);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let player: SharedAudioPlayer = Arc::new(parking_lot::Mutex::new(
+        AudioPlayer::new(
+            "session".into(),
+            "999".into(),
+            Arc::new(HashMap::new()),
+            tx,
+            5000,
+            10,
+        )
+        .unwrap(),
+    ));
+    spawn_playback_clock(&player);
+    player
+        .lock()
+        .play(
+            test_track(2000),
+            Box::new(Cursor::new(wav)),
+            Some("wav"),
+            None,
+            None,
+        )
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let position = player.lock().position_ms();
+    assert!(
+        (100..=900).contains(&position),
+        "playback should advance in real time without a voice pacer, got {position}ms"
+    );
+
+    player.lock().pacer_attached();
+    let frozen = player.lock().position_ms();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        player.lock().position_ms(),
+        frozen,
+        "offline clock must not consume frames while an RTP pacer owns the player"
+    );
+
+    player.lock().pacer_detached();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let resumed = player.lock().position_ms();
+    assert!(
+        resumed >= frozen + 120,
+        "clock should resume after the voice pacer detaches: frozen={frozen} resumed={resumed}"
+    );
+
+    player.lock().set_paused(true);
+    let paused_at = player.lock().position_ms();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        player.lock().position_ms(),
+        paused_at,
+        "paused playback must not advance while offline"
+    );
+
+    player.lock().stop();
+    let _ = collect_events(&mut rx);
+}
+
+#[tokio::test]
+async fn playback_clock_finishes_track_without_voice() {
+    let wav = make_sine_wav(440, 300);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let player: SharedAudioPlayer = Arc::new(parking_lot::Mutex::new(
+        AudioPlayer::new(
+            "session".into(),
+            "999".into(),
+            Arc::new(HashMap::new()),
+            tx,
+            5000,
+            10,
+        )
+        .unwrap(),
+    ));
+    spawn_playback_clock(&player);
+    player
+        .lock()
+        .play(
+            test_track(300),
+            Box::new(Cursor::new(wav)),
+            Some("wav"),
+            None,
+            None,
+        )
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while player.lock().current_track().is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        player.lock().current_track().is_none(),
+        "track should reach the end without a voice connection"
+    );
     let events = collect_events(&mut rx);
     assert!(events.iter().any(|event| matches!(
         event,
