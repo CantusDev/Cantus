@@ -302,6 +302,7 @@ fn handle_session_description_op(
 }
 
 async fn handle_dave_json_op(
+    guild_id: &str,
     dave: &Arc<Mutex<DaveManager>>,
     out_tx: &mpsc::UnboundedSender<WsMessage>,
     op: u8,
@@ -352,13 +353,16 @@ async fn handle_dave_json_op(
     {
         Ok(outgoing) => outgoing,
         Err(error) => {
-            warn!(op, %error, "DAVE json event worker failed");
+            warn!(guild_id, op, %error, "DAVE json event worker failed");
             Vec::new()
         }
     };
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if elapsed_ms >= 100 {
-        warn!(op, elapsed_ms, "DAVE json event processing was slow");
+        warn!(
+            guild_id,
+            op, elapsed_ms, "DAVE json event processing was slow"
+        );
     }
     send_dave_outgoing(out_tx, outgoing);
 }
@@ -519,7 +523,7 @@ async fn handle_text_payload(
             }
         }
         11 | 13 | 21 | 22 | 24 => {
-            handle_dave_json_op(ctx.dave, ctx.out_tx, payload.op, &payload.d).await;
+            handle_dave_json_op(ctx.guild_id, ctx.dave, ctx.out_tx, payload.op, &payload.d).await;
         }
         _ => {
             debug!(guild_id = %ctx.guild_id, op = payload.op, "received voice gateway op");
@@ -634,7 +638,10 @@ async fn run_voice_session(config: VoiceSessionConfig) {
         .as_deref()
         .and_then(|c| c.parse::<u64>().ok())
         .unwrap_or_else(|| config.guild_id.parse::<u64>().unwrap_or(0));
-    let dave = Arc::new(Mutex::new(DaveManager::new(uid_num, cid_num)));
+    let guild_num = config.guild_id.parse::<u64>().unwrap_or(0);
+    let dave = Arc::new(Mutex::new(
+        DaveManager::new(uid_num, cid_num).with_guild_id(guild_num),
+    ));
     let speaking_active = Arc::new(AtomicBool::new(false));
 
     let (out_tx, out_rx) = mpsc::unbounded_channel::<WsMessage>();

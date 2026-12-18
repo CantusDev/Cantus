@@ -18,6 +18,7 @@ pub enum DaveOutgoing {
 pub struct DaveManager {
     user_id: u64,
     channel_id: u64,
+    guild_id: u64,
     protocol_version: u16,
     session: Option<DaveSession>,
     recognized_users: HashSet<u64>,
@@ -32,11 +33,18 @@ impl DaveManager {
         Self {
             user_id,
             channel_id,
+            guild_id: 0,
             protocol_version: 0,
             session: None,
             recognized_users,
             pending_transitions: HashMap::new(),
         }
+    }
+
+    #[must_use]
+    pub const fn with_guild_id(mut self, guild_id: u64) -> Self {
+        self.guild_id = guild_id;
+        self
     }
 
     #[must_use]
@@ -80,6 +88,10 @@ impl DaveManager {
 
     /// Handles `OP 24 dave_protocol_prepare_epoch`.
     pub fn on_prepare_epoch(&mut self, epoch: u64, protocol_version: u16) -> Vec<DaveOutgoing> {
+        debug!(
+            guild_id = self.guild_id,
+            epoch, protocol_version, "received DAVE prepare epoch"
+        );
         self.protocol_version = protocol_version;
         if epoch == 1 && protocol_version > 0 {
             return self.init_epoch(protocol_version);
@@ -103,7 +115,7 @@ impl DaveManager {
                 .map_err(|e| format!("{e:?}")),
         };
         if let Err(e) = res {
-            warn!(error = ?e, "failed to initialize DAVE session");
+            warn!(guild_id = self.guild_id, error = ?e, "failed to initialize DAVE session");
             return Vec::new();
         }
         self.make_key_package()
@@ -121,7 +133,7 @@ impl DaveManager {
                 vec![DaveOutgoing::Binary(frame)]
             }
             Err(e) => {
-                warn!(error = ?e, "failed to create DAVE key package");
+                warn!(guild_id = self.guild_id, error = ?e, "failed to create DAVE key package");
                 Vec::new()
             }
         }
@@ -133,9 +145,20 @@ impl DaveManager {
         transition_id: u16,
         protocol_version: u16,
     ) -> Vec<DaveOutgoing> {
+        debug!(
+            guild_id = self.guild_id,
+            transition_id, protocol_version, "received DAVE prepare transition"
+        );
         if let Some(session) = &mut self.session {
             if let Err(e) = session.prepare_transition(transition_id, protocol_version) {
-                warn!(transition_id, protocol_version, error = ?e, "DAVE prepare_transition failed");
+                warn!(
+                    guild_id = self.guild_id,
+                    transition_id,
+                    protocol_version,
+                    error = ?e,
+                    "DAVE prepare_transition failed"
+                );
+                return Vec::new();
             }
             if protocol_version == 0 {
                 session.set_passthrough_mode(true, None);
@@ -171,13 +194,24 @@ impl DaveManager {
                         self.session = None;
                     }
                     debug!(
+                        guild_id = self.guild_id,
                         transition_id,
                         protocol_version = self.protocol_version,
                         "executed DAVE transition"
                     );
                 }
-                Ok(false) => {}
-                Err(e) => warn!(transition_id, error = ?e, "DAVE execute_transition failed"),
+                Ok(false) => {
+                    debug!(
+                        guild_id = self.guild_id,
+                        transition_id, "no prepared DAVE transition to execute"
+                    );
+                }
+                Err(e) => warn!(
+                    guild_id = self.guild_id,
+                    transition_id,
+                    error = ?e,
+                    "DAVE execute_transition failed"
+                ),
             }
         }
     }
@@ -209,32 +243,47 @@ impl DaveManager {
             }
             Ok(None) => Vec::new(),
             Err(e) => {
-                warn!(error = ?e, "DAVE process_proposals failed");
+                warn!(guild_id = self.guild_id, error = ?e, "DAVE process_proposals failed");
                 Vec::new()
             }
         }
     }
 
-    fn finish_transition(&mut self, transition_id: u16, ok: bool) -> Vec<DaveOutgoing> {
-        if ok {
-            if let Some(session) = &mut self.session {
-                let ver = session.protocol_version().get();
-                let _ = session.prepare_transition(transition_id, ver);
-            }
-            if transition_id == 0 {
-                Vec::new()
-            } else {
-                vec![DaveOutgoing::Json(
-                    json!({ "op": 23, "d": { "transition_id": transition_id } }).to_string(),
-                )]
-            }
-        } else {
-            let mut out = vec![DaveOutgoing::Json(
-                json!({ "op": 31, "d": { "transition_id": transition_id } }).to_string(),
-            )];
-            out.extend(self.init_epoch(self.protocol_version));
-            out
+    fn prepare_processed_transition(&mut self, transition_id: u16) -> Vec<DaveOutgoing> {
+        let Some(session) = &mut self.session else {
+            return Vec::new();
+        };
+        let protocol_version = session.protocol_version().get();
+        if let Err(e) = session.prepare_transition(transition_id, protocol_version) {
+            warn!(
+                guild_id = self.guild_id,
+                transition_id,
+                protocol_version,
+                error = ?e,
+                "DAVE prepare_transition after commit/welcome failed"
+            );
+            return self.invalid_commit_welcome(transition_id);
         }
+        if transition_id == 0 {
+            return Vec::new();
+        }
+        self.pending_transitions
+            .insert(transition_id, protocol_version);
+        vec![DaveOutgoing::Json(
+            json!({
+                "op": 23,
+                "d": { "transition_id": transition_id }
+            })
+            .to_string(),
+        )]
+    }
+
+    fn invalid_commit_welcome(&mut self, transition_id: u16) -> Vec<DaveOutgoing> {
+        let mut out = vec![DaveOutgoing::Json(
+            json!({ "op": 31, "d": { "transition_id": transition_id } }).to_string(),
+        )];
+        out.extend(self.init_epoch(self.protocol_version));
+        out
     }
 
     /// Handles binary voice gateway frames (`[seq_u16_be, opcode_u8, payload...]`).
@@ -249,43 +298,58 @@ impl DaveManager {
                 if let Some(session) = &mut self.session
                     && let Err(e) = session.set_external_sender(payload)
                 {
-                    warn!(error = ?e, "DAVE set_external_sender failed");
+                    warn!(guild_id = self.guild_id, error = ?e, "DAVE set_external_sender failed");
                 }
                 Vec::new()
             }
             27 => self.handle_proposals(payload),
             29 if payload.len() >= 2 => {
                 let transition_id = u16::from_be_bytes([payload[0], payload[1]]);
-                let ok = match self
+                let result = self
                     .session
                     .as_mut()
-                    .map(|s| s.process_commit(&payload[2..]))
-                {
-                    Some(Ok(_)) => true,
-                    Some(Err(e)) => {
-                        warn!(transition_id, error = ?e, "DAVE process_commit failed");
-                        false
+                    .map(|s| s.process_commit(&payload[2..]));
+                match result {
+                    Some(Ok(true)) => self.prepare_processed_transition(transition_id),
+                    Some(Ok(false)) => {
+                        debug!(
+                            guild_id = self.guild_id,
+                            transition_id, "ignored DAVE commit"
+                        );
+                        Vec::new()
                     }
-                    None => return Vec::new(),
-                };
-                self.finish_transition(transition_id, ok)
+                    Some(Err(e)) => {
+                        warn!(
+                            guild_id = self.guild_id,
+                            transition_id,
+                            error = ?e,
+                            "DAVE process_commit failed"
+                        );
+                        self.invalid_commit_welcome(transition_id)
+                    }
+                    None => Vec::new(),
+                }
             }
             30 if payload.len() >= 2 => {
                 let transition_id = u16::from_be_bytes([payload[0], payload[1]]);
                 let users = self.recognized_vec();
-                let ok = match self
+                let result = self
                     .session
                     .as_mut()
-                    .map(|s| s.process_welcome(&payload[2..], Some(&users)))
-                {
-                    Some(Ok(())) => true,
+                    .map(|s| s.process_welcome(&payload[2..], Some(&users)));
+                match result {
+                    Some(Ok(())) => self.prepare_processed_transition(transition_id),
                     Some(Err(e)) => {
-                        warn!(transition_id, error = ?e, "DAVE process_welcome failed");
-                        false
+                        warn!(
+                            guild_id = self.guild_id,
+                            transition_id,
+                            error = ?e,
+                            "DAVE process_welcome failed"
+                        );
+                        self.invalid_commit_welcome(transition_id)
                     }
-                    None => return Vec::new(),
-                };
-                self.finish_transition(transition_id, ok)
+                    None => Vec::new(),
+                }
             }
             _ => Vec::new(),
         }
@@ -306,7 +370,7 @@ impl DaveManager {
         match session.encrypt_opus(opus) {
             Ok(enc) => enc,
             Err(e) => {
-                warn!(error = ?e, "DAVE encrypt_opus failed; falling back to passthrough");
+                warn!(guild_id = self.guild_id, error = ?e, "DAVE encrypt_opus failed; falling back to passthrough");
                 Cow::Borrowed(opus)
             }
         }
