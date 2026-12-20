@@ -1,9 +1,15 @@
 #[cfg(target_os = "linux")]
 use parking_lot::Mutex;
 #[cfg(target_os = "linux")]
+use std::collections::HashSet;
+#[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
-use std::io;
+use std::io::{self, Read};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
@@ -14,18 +20,26 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(target_os = "linux")]
-const REPORT_INTERVAL: Duration = Duration::from_secs(5);
+const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
-const PROCESS_SPIKE_PERCENT: f64 = 25.0;
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg(target_os = "linux")]
-const THREAD_SPIKE_PERCENT: f64 = 10.0;
+const PROCESS_SPIKE_PERCENT: f64 = 80.0;
 #[cfg(target_os = "linux")]
-const RUNTIME_LAG_WARN_MS: u64 = 100;
+const THREAD_SPIKE_PERCENT: f64 = 50.0;
+#[cfg(target_os = "linux")]
+const RUNTIME_LAG_WARN_MS: u64 = 500;
 #[cfg(target_os = "linux")]
 const MAX_REPORTED_THREADS: usize = 8;
+#[cfg(target_os = "linux")]
+const MAX_TRACKED_PROCESSES: usize = 32;
+#[cfg(target_os = "linux")]
+const MAX_PROCESS_TREE_DEPTH: usize = 4;
 
 #[cfg(target_os = "linux")]
 static LAST_HEARTBEAT: Mutex<Option<Instant>> = Mutex::new(None);
+#[cfg(target_os = "linux")]
+static MAX_RUNTIME_LAG_MS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
@@ -43,6 +57,22 @@ struct ThreadUsage {
     cpu_percent: f64,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+struct ProcessSample {
+    pid: u32,
+    name: String,
+    cpu_jiffies: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+struct ProcessUsage {
+    name: String,
+    pid: u32,
+    cpu_percent: f64,
+}
+
 pub fn start() {
     #[cfg(target_os = "linux")]
     start_linux();
@@ -52,13 +82,22 @@ pub fn start() {
 
 #[cfg(target_os = "linux")]
 fn start_linux() {
-    *LAST_HEARTBEAT.lock() = Some(Instant::now());
-    tokio::spawn(async {
+    let started = Instant::now();
+    *LAST_HEARTBEAT.lock() = Some(started);
+    MAX_RUNTIME_LAG_MS.store(0, Ordering::Relaxed);
+    tokio::spawn(async move {
         let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last = None;
         loop {
             tick.tick().await;
-            *LAST_HEARTBEAT.lock() = Some(Instant::now());
+            let now = Instant::now();
+            if let Some(previous) = last {
+                let lag = runtime_lag_ms(now.duration_since(previous));
+                MAX_RUNTIME_LAG_MS.fetch_max(lag, Ordering::Relaxed);
+            }
+            last = Some(now);
+            *LAST_HEARTBEAT.lock() = Some(now);
         }
     });
     match std::thread::Builder::new()
@@ -79,60 +118,67 @@ fn start_linux() {
 #[cfg(target_os = "linux")]
 fn run_linux() {
     let tick_hz = proc_tick_hz().max(1.0);
+    let mut buf = String::new();
     let mut previous_at = Instant::now();
-    let mut previous = read_threads().unwrap_or_default();
-    let mut previous_process_jiffies = read_process_jiffies().unwrap_or(0);
+    let mut previous = read_threads(&mut buf).unwrap_or_default();
+    let mut previous_children = read_children(&mut buf);
+    let mut previous_process_jiffies = read_process_jiffies(&mut buf).unwrap_or(0);
     let mut warned_unreadable = false;
     let mut spike_started: Option<Instant> = None;
     let mut last_report: Option<Instant> = None;
+    let mut last_summary: Option<Instant> = None;
 
     loop {
         std::thread::sleep(SAMPLE_INTERVAL);
         let now = Instant::now();
         let elapsed = now.duration_since(previous_at).as_secs_f64().max(0.001);
 
-        let current = match read_threads() {
+        let current = match read_threads(&mut buf) {
             Ok(threads) => threads,
             Err(error) => {
                 if !warned_unreadable {
                     warn!(%error, "CPU watchdog cannot read /proc/self/task");
                     warned_unreadable = true;
                 }
+                previous.clear();
+                previous_children = read_children(&mut buf);
+                previous_process_jiffies =
+                    read_process_jiffies(&mut buf).unwrap_or(previous_process_jiffies);
                 previous_at = now;
                 continue;
             }
         };
-
-        let current_process_jiffies = read_process_jiffies()
+        warned_unreadable = false;
+        let current_children = read_children(&mut buf);
+        let current_process_jiffies = read_process_jiffies(&mut buf)
             .unwrap_or_else(|| current.iter().map(|sample| sample.cpu_jiffies).sum());
         let process_percent = percent(
             current_process_jiffies.saturating_sub(previous_process_jiffies),
             tick_hz,
             elapsed,
         );
-        let mut usage: Vec<ThreadUsage> = Vec::new();
-        for sample in &current {
-            let previous_jiffies = previous
-                .iter()
-                .find(|old| old.tid == sample.tid)
-                .map_or(sample.cpu_jiffies, |old| old.cpu_jiffies);
-            let delta = sample.cpu_jiffies.saturating_sub(previous_jiffies);
-            if delta == 0 {
-                continue;
-            }
-            let cpu_percent = percent(delta, tick_hz, elapsed);
-            if cpu_percent >= 0.1 {
-                usage.push(ThreadUsage {
-                    name: sample.name.clone(),
-                    tid: sample.tid,
-                    cpu_percent,
-                });
-            }
-        }
-        usage.sort_by(|left, right| right.cpu_percent.total_cmp(&left.cpu_percent));
+        let usage = thread_usage(&previous, &current, tick_hz, elapsed);
+        let child_usage = process_usage(&previous_children, &current_children, tick_hz, elapsed);
+        let children_percent: f64 = child_usage.iter().map(|child| child.cpu_percent).sum();
+        let tree_percent = process_percent + children_percent;
         let hottest = usage.first().map_or(0.0, |thread| thread.cpu_percent);
         let lag_ms = heartbeat_lag_ms();
-        let spike = process_percent >= PROCESS_SPIKE_PERCENT
+        if last_summary.is_none_or(|reported| now.duration_since(reported) >= SUMMARY_INTERVAL) {
+            last_summary = Some(now);
+            let threads = format_thread_usage(&usage);
+            let children = format_process_usage(&child_usage);
+            info!(
+                process_cpu_percent = process_percent,
+                children_cpu_percent = children_percent,
+                hottest_thread_percent = hottest,
+                runtime_lag_ms = lag_ms,
+                thread_count = current.len(),
+                threads = %threads,
+                children = %children,
+                "CPU usage sample"
+            );
+        }
+        let spike = tree_percent >= PROCESS_SPIKE_PERCENT
             || hottest >= THREAD_SPIKE_PERCENT
             || lag_ms >= RUNTIME_LAG_WARN_MS;
 
@@ -143,12 +189,15 @@ fn run_linux() {
             if should_report {
                 last_report = Some(now);
                 let threads = format_thread_usage(&usage);
+                let children = format_process_usage(&child_usage);
                 warn!(
                     process_cpu_percent = process_percent,
+                    children_cpu_percent = children_percent,
                     hottest_thread_percent = hottest,
                     spike_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     runtime_lag_ms = lag_ms,
                     threads = %threads,
+                    children = %children,
                     "CPU spike detected"
                 );
             }
@@ -163,9 +212,70 @@ fn run_linux() {
         }
 
         previous = current;
+        previous_children = current_children;
         previous_at = now;
         previous_process_jiffies = current_process_jiffies;
     }
+}
+
+#[cfg(target_os = "linux")]
+fn thread_usage(
+    previous: &[ThreadSample],
+    current: &[ThreadSample],
+    tick_hz: f64,
+    elapsed: f64,
+) -> Vec<ThreadUsage> {
+    let mut usage = Vec::new();
+    for sample in current {
+        let previous_jiffies = previous
+            .iter()
+            .find(|old| old.tid == sample.tid)
+            .map_or(sample.cpu_jiffies, |old| old.cpu_jiffies);
+        let delta = sample.cpu_jiffies.saturating_sub(previous_jiffies);
+        if delta == 0 {
+            continue;
+        }
+        let cpu_percent = percent(delta, tick_hz, elapsed);
+        if cpu_percent >= 0.1 {
+            usage.push(ThreadUsage {
+                name: sample.name.clone(),
+                tid: sample.tid,
+                cpu_percent,
+            });
+        }
+    }
+    usage.sort_by(|left, right| right.cpu_percent.total_cmp(&left.cpu_percent));
+    usage
+}
+
+#[cfg(target_os = "linux")]
+fn process_usage(
+    previous: &[ProcessSample],
+    current: &[ProcessSample],
+    tick_hz: f64,
+    elapsed: f64,
+) -> Vec<ProcessUsage> {
+    let mut usage = Vec::new();
+    for sample in current {
+        let previous_jiffies = previous
+            .iter()
+            .find(|old| old.pid == sample.pid)
+            .map_or(sample.cpu_jiffies, |old| old.cpu_jiffies);
+        let delta = sample.cpu_jiffies.saturating_sub(previous_jiffies);
+        if delta == 0 {
+            continue;
+        }
+        let cpu_percent = percent(delta, tick_hz, elapsed);
+        if cpu_percent >= 0.1 {
+            usage.push(ProcessUsage {
+                name: sample.name.clone(),
+                pid: sample.pid,
+                cpu_percent,
+            });
+        }
+    }
+    usage.sort_by(|left, right| right.cpu_percent.total_cmp(&left.cpu_percent));
+    usage
 }
 
 #[cfg(target_os = "linux")]
@@ -185,15 +295,44 @@ fn format_thread_usage(usage: &[ThreadUsage]) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn heartbeat_lag_ms() -> u64 {
-    let last = *LAST_HEARTBEAT.lock();
-    last.map_or(0, |at| {
-        u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
-    })
+fn format_process_usage(usage: &[ProcessUsage]) -> String {
+    usage
+        .iter()
+        .take(MAX_REPORTED_THREADS)
+        .map(|process| {
+            format!(
+                "{}#{}={:.1}%",
+                process.name, process.pid, process.cpu_percent
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(target_os = "linux")]
-fn read_threads() -> io::Result<Vec<ThreadSample>> {
+fn runtime_lag_ms(gap: Duration) -> u64 {
+    u64::try_from(gap.saturating_sub(HEARTBEAT_INTERVAL).as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(target_os = "linux")]
+fn heartbeat_lag_ms() -> u64 {
+    let recorded = MAX_RUNTIME_LAG_MS.swap(0, Ordering::Relaxed);
+    let current = LAST_HEARTBEAT
+        .lock()
+        .as_ref()
+        .map_or(0, |at| runtime_lag_ms(at.elapsed()));
+    recorded.max(current)
+}
+
+#[cfg(target_os = "linux")]
+fn read_file(path: impl AsRef<Path>, buf: &mut String) -> io::Result<()> {
+    buf.clear();
+    fs::File::open(path)?.read_to_string(buf)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_threads(buf: &mut String) -> io::Result<Vec<ThreadSample>> {
     let mut threads = Vec::new();
     for entry in fs::read_dir("/proc/self/task")? {
         let entry = entry?;
@@ -204,10 +343,10 @@ fn read_threads() -> io::Result<Vec<ThreadSample>> {
         else {
             continue;
         };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+        if read_file(entry.path().join("stat"), buf).is_err() {
             continue;
-        };
-        if let Some(sample) = parse_thread_stat(&stat, tid) {
+        }
+        if let Some(sample) = parse_thread_stat(buf, tid) {
             threads.push(sample);
         }
     }
@@ -218,9 +357,54 @@ fn read_threads() -> io::Result<Vec<ThreadSample>> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_process_jiffies() -> Option<u64> {
-    let stat = fs::read_to_string("/proc/self/stat").ok()?;
-    parse_thread_stat(&stat, 0).map(|sample| sample.cpu_jiffies)
+fn read_children(buf: &mut String) -> Vec<ProcessSample> {
+    let mut children = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pending = vec![(std::process::id(), 0_usize)];
+    while let Some((parent, depth)) = pending.pop() {
+        if depth >= MAX_PROCESS_TREE_DEPTH {
+            continue;
+        }
+        let Ok(tasks) = fs::read_dir(format!("/proc/{parent}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            if read_file(task.path().join("children"), buf).is_err() {
+                continue;
+            }
+            let pids: Vec<u32> = buf
+                .split_whitespace()
+                .filter_map(|value| value.parse::<u32>().ok())
+                .collect();
+            for pid in pids {
+                if pid == 0 || !seen.insert(pid) {
+                    continue;
+                }
+                if read_file(format!("/proc/{pid}/stat"), buf).is_err() {
+                    continue;
+                }
+                let Some(sample) = parse_thread_stat(buf, pid) else {
+                    continue;
+                };
+                children.push(ProcessSample {
+                    pid,
+                    name: sample.name,
+                    cpu_jiffies: sample.cpu_jiffies,
+                });
+                if children.len() >= MAX_TRACKED_PROCESSES {
+                    return children;
+                }
+                pending.push((pid, depth + 1));
+            }
+        }
+    }
+    children
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_jiffies(buf: &mut String) -> Option<u64> {
+    read_file("/proc/self/stat", buf).ok()?;
+    parse_thread_stat(buf, 0).map(|sample| sample.cpu_jiffies)
 }
 
 #[cfg(target_os = "linux")]
@@ -272,5 +456,13 @@ mod tests {
     fn computes_cpu_percent_from_jiffies() {
         assert!((percent(100, 100.0, 1.0) - 100.0).abs() < 1e-9);
         assert!((percent(200, 100.0, 1.0) - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn heartbeat_gap_beyond_interval_is_runtime_lag() {
+        assert_eq!(runtime_lag_ms(Duration::from_millis(99)), 0);
+        assert_eq!(runtime_lag_ms(Duration::from_millis(100)), 0);
+        assert_eq!(runtime_lag_ms(Duration::from_millis(101)), 1);
+        assert_eq!(runtime_lag_ms(Duration::from_millis(250)), 150);
     }
 }
