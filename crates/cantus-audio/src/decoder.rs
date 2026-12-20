@@ -6,12 +6,14 @@ use rubato::{
     Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
     WindowFunction,
 };
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
 use symphonia::core::units::Time;
 use thiserror::Error;
 
@@ -50,10 +52,61 @@ pub struct SymphoniaDecoder {
     eof: bool,
     seekable: bool,
     rates_logged: bool,
+    mode: DecodeMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeMode {
+    Passthrough,
+    Pcm,
+}
+
+pub enum NextFrame {
+    Opus(Vec<u8>),
+    Pcm,
+    Eof,
 }
 
 pub enum AnyDecoder {
     Symphonia(SymphoniaDecoder),
+}
+
+fn decode_mode(params: &AudioCodecParameters) -> DecodeMode {
+    let supported = params.codec == CODEC_ID_OPUS
+        && params.sample_rate == Some(SAMPLE_RATE)
+        && params
+            .channels
+            .as_ref()
+            .is_some_and(|channels| channels.count() == CHANNELS);
+    if supported {
+        DecodeMode::Passthrough
+    } else {
+        DecodeMode::Pcm
+    }
+}
+
+/// Returns whether `data` is one Opus packet covering exactly a 20ms Discord frame.
+fn opus_packet_is_20ms(data: &[u8]) -> bool {
+    let Some(&toc) = data.first() else {
+        return false;
+    };
+    let config = toc >> 3;
+    let frame_half_ms: u32 = if config < 12 {
+        [20, 40, 80, 120][usize::from(config % 4)]
+    } else if config < 16 {
+        [20, 40][usize::from(config % 2)]
+    } else {
+        [5, 10, 20, 40][usize::from(config % 4)]
+    };
+    let frames: u32 = match toc & 0x03 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => match data.get(1) {
+            Some(&count) => u32::from(count & 0x3F),
+            None => return false,
+        },
+    };
+    frames > 0 && frame_half_ms * frames == 40
 }
 
 /// Splits interleaved PCM into stereo left/right buffers without per-sample
@@ -119,6 +172,7 @@ impl SymphoniaDecoder {
             .map_or(2, symphonia::core::audio::Channels::count);
         let decoder =
             codec_registry().make_audio_decoder(audio_params, &AudioDecoderOptions::default())?;
+        let mode = decode_mode(audio_params);
 
         Ok(Self {
             format,
@@ -136,6 +190,7 @@ impl SymphoniaDecoder {
             eof: false,
             seekable,
             rates_logged: false,
+            mode,
         })
     }
 
@@ -228,10 +283,14 @@ impl SymphoniaDecoder {
         }
     }
 
-    fn next_decoded(&mut self) -> Result<Option<(Vec<f32>, u32, usize)>, AudioDecodeError> {
+    fn next_track_packet(&mut self) -> Result<Option<Packet>, AudioDecodeError> {
         loop {
-            let packet = match self.format.next_packet() {
-                Ok(Some(p)) => p,
+            match self.format.next_packet() {
+                Ok(Some(packet)) => {
+                    if packet.track_id == self.track_id {
+                        return Ok(Some(packet));
+                    }
+                }
                 Ok(None) => {
                     self.eof = true;
                     return Ok(None);
@@ -244,32 +303,61 @@ impl SymphoniaDecoder {
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     self.decoder.reset();
-                    continue;
                 }
-                Err(e) => return Err(AudioDecodeError::Probe(e)),
-            };
-
-            if packet.track_id != self.track_id {
-                continue;
-            }
-
-            match self.decoder.decode(&packet) {
-                Ok(decoded) if decoded.frames() > 0 => {
-                    let frames = decoded.frames();
-                    let (spec_rate, ch_count) = {
-                        let spec = decoded.spec();
-                        (spec.rate(), spec.channels().count().max(1))
-                    };
-                    let mut samples = std::mem::take(&mut self.decode_buf);
-                    samples.clear();
-                    samples.resize(frames * ch_count, 0.0);
-                    decoded.copy_to_slice_interleaved(&mut samples);
-                    return Ok(Some((samples, spec_rate, ch_count)));
-                }
-                Ok(_) | Err(SymphoniaError::DecodeError(_)) => {}
                 Err(e) => return Err(AudioDecodeError::Probe(e)),
             }
         }
+    }
+
+    fn decode_packet_to_pending(&mut self, packet: &Packet) -> Result<(), AudioDecodeError> {
+        let decoded = match self.decoder.decode(packet) {
+            Ok(decoded) if decoded.frames() > 0 => {
+                let frames = decoded.frames();
+                let (spec_rate, ch_count) = {
+                    let spec = decoded.spec();
+                    (spec.rate(), spec.channels().count().max(1))
+                };
+                let mut samples = std::mem::take(&mut self.decode_buf);
+                samples.clear();
+                samples.resize(frames * ch_count, 0.0);
+                decoded.copy_to_slice_interleaved(&mut samples);
+                Some((samples, spec_rate, ch_count))
+            }
+            Ok(_) | Err(SymphoniaError::DecodeError(_)) => None,
+            Err(e) => return Err(AudioDecodeError::Probe(e)),
+        };
+        let Some((samples, spec_rate, ch_count)) = decoded else {
+            return Ok(());
+        };
+        let container_rate = self.source_sample_rate;
+        let input_rate = Self::resolved_input_rate(spec_rate, container_rate);
+        let should_log = !self.rates_logged
+            && self.resampler.is_none()
+            && self.pending_left.is_empty()
+            && self.pending_right.is_empty();
+        if should_log {
+            self.rates_logged = true;
+            tracing::debug!(
+                spec_rate,
+                input_rate,
+                container_rate,
+                ch_count,
+                "audio decode rates"
+            );
+        }
+        self.ensure_resampler(input_rate)?;
+        self.push_pcm_samples(&samples, ch_count);
+        self.decode_buf = samples;
+        let _ = self.source_channels;
+        Ok(())
+    }
+
+    fn decode_next_packet(&mut self) -> Result<bool, AudioDecodeError> {
+        let Some(packet) = self.next_track_packet()? else {
+            return Ok(false);
+        };
+        self.decode_packet_to_pending(&packet)?;
+        Ok(true)
     }
 
     fn push_pcm_samples(&mut self, samples: &[f32], ch_count: usize) {
@@ -335,29 +423,9 @@ impl SymphoniaDecoder {
     pub fn read_frame(&mut self, out: &mut PcmBuffer) -> Result<bool, AudioDecodeError> {
         out.clear();
         while self.pending_left.len() < FRAME_SAMPLES && !self.eof {
-            let Some((samples, spec_rate, ch_count)) = self.next_decoded()? else {
+            if !self.decode_next_packet()? {
                 break;
-            };
-            let container_rate = self.source_sample_rate;
-            let input_rate = Self::resolved_input_rate(spec_rate, container_rate);
-            let should_log = !self.rates_logged
-                && self.resampler.is_none()
-                && self.pending_left.is_empty()
-                && self.pending_right.is_empty();
-            if should_log {
-                self.rates_logged = true;
-                tracing::debug!(
-                    spec_rate,
-                    input_rate,
-                    container_rate,
-                    ch_count,
-                    "audio decode rates"
-                );
             }
-            self.ensure_resampler(input_rate)?;
-            self.push_pcm_samples(&samples, ch_count);
-            self.decode_buf = samples;
-            let _ = self.source_channels;
         }
 
         if self.pending_left.is_empty() {
@@ -372,6 +440,39 @@ impl SymphoniaDecoder {
             out.channels[1].resize(FRAME_SAMPLES, 0.0);
         }
         Ok(true)
+    }
+
+    /// Reads the next frame, passing raw 20ms Opus packets through while
+    /// `allow_passthrough` stays true. Volume/filter changes or non-20ms
+    /// packets permanently fall back to PCM decoding for the rest of the track.
+    ///
+    /// # Errors
+    /// Returns an error when probing/decoding fails.
+    pub fn read_next(
+        &mut self,
+        out: &mut PcmBuffer,
+        allow_passthrough: bool,
+    ) -> Result<NextFrame, AudioDecodeError> {
+        if !allow_passthrough {
+            self.mode = DecodeMode::Pcm;
+        }
+        if self.mode == DecodeMode::Passthrough && self.pending_left.is_empty() && !self.eof {
+            match self.next_track_packet()? {
+                None => return Ok(NextFrame::Eof),
+                Some(packet) => {
+                    if opus_packet_is_20ms(&packet.data) {
+                        return Ok(NextFrame::Opus(packet.data.to_vec()));
+                    }
+                    self.mode = DecodeMode::Pcm;
+                    self.decode_packet_to_pending(&packet)?;
+                }
+            }
+        }
+        if self.read_frame(out)? {
+            Ok(NextFrame::Pcm)
+        } else {
+            Ok(NextFrame::Eof)
+        }
     }
 }
 
@@ -393,6 +494,20 @@ impl AnyDecoder {
     pub fn read_frame(&mut self, out: &mut PcmBuffer) -> Result<bool, AudioDecodeError> {
         match self {
             Self::Symphonia(d) => d.read_frame(out),
+        }
+    }
+
+    /// Reads the next frame, preferring raw Opus passthrough when allowed.
+    ///
+    /// # Errors
+    /// Returns an error when decoding fails.
+    pub fn read_next(
+        &mut self,
+        out: &mut PcmBuffer,
+        allow_passthrough: bool,
+    ) -> Result<NextFrame, AudioDecodeError> {
+        match self {
+            Self::Symphonia(d) => d.read_next(out, allow_passthrough),
         }
     }
 }
@@ -466,6 +581,7 @@ pub fn open_decoder(
         .channels
         .as_ref()
         .map_or(2, symphonia::core::audio::Channels::count);
+    let mode = decode_mode(&audio_params);
 
     let mut dec = SymphoniaDecoder {
         format,
@@ -483,6 +599,7 @@ pub fn open_decoder(
         eof: false,
         seekable,
         rates_logged: false,
+        mode,
     };
     if let Some(pos) = start_ms.filter(|p| *p > 0) {
         dec.seek(pos)?;
@@ -533,5 +650,29 @@ impl OpusFrameEncoder {
             .encoder
             .encode_float(&self.interleaved, &mut self.output_buf)?;
         Ok(self.output_buf[..len].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opus_packet_is_20ms;
+
+    #[test]
+    fn accepts_single_20ms_opus_packets() {
+        assert!(opus_packet_is_20ms(&[0xF8, 0x00]));
+        assert!(opus_packet_is_20ms(&[0x01, 0x00]));
+        assert!(opus_packet_is_20ms(&[0xF1, 0x00]));
+        assert!(opus_packet_is_20ms(&[0xFF, 1, 0x00]));
+    }
+
+    #[test]
+    fn rejects_other_durations_and_malformed_packets() {
+        assert!(!opus_packet_is_20ms(&[]));
+        assert!(!opus_packet_is_20ms(&[0x00, 0x00]));
+        assert!(!opus_packet_is_20ms(&[0xF9, 0x00]));
+        assert!(!opus_packet_is_20ms(&[24, 0x00]));
+        assert!(!opus_packet_is_20ms(&[0xFF]));
+        assert!(!opus_packet_is_20ms(&[0xFF, 0]));
+        assert!(!opus_packet_is_20ms(&[0xFF, 2, 0x00]));
     }
 }

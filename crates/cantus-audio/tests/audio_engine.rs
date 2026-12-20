@@ -1,4 +1,4 @@
-use cantus_audio::decoder::OpusFrameEncoder;
+use cantus_audio::decoder::{NextFrame, OpusFrameEncoder};
 use cantus_audio::filters::FilterChain;
 use cantus_audio::format::{FRAME_SAMPLES, PcmBuffer, SAMPLE_RATE};
 use cantus_audio::{AudioPlayer, PlayerEvent, SymphoniaDecoder};
@@ -400,6 +400,149 @@ async fn playback_clock_finishes_track_without_voice() {
         player.lock().current_track().is_none(),
         "track should reach the end without a voice connection"
     );
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        PlayerEvent::TrackEnd {
+            reason: AudioTrackEndReason::Finished,
+            ..
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::TrackException { .. }))
+    );
+}
+
+const OPUS_WEBM: &[u8] = include_bytes!("fixtures/opus_1s.webm");
+
+fn raw_opus_packets() -> Vec<Vec<u8>> {
+    let mut decoder =
+        SymphoniaDecoder::open(Box::new(Cursor::new(OPUS_WEBM.to_vec())), Some("webm")).unwrap();
+    let mut pcm = PcmBuffer::with_capacity(FRAME_SAMPLES);
+    let mut packets = Vec::new();
+    loop {
+        match decoder.read_next(&mut pcm, true).unwrap() {
+            NextFrame::Opus(packet) => packets.push(packet),
+            NextFrame::Pcm => panic!("opus webm must stay in passthrough"),
+            NextFrame::Eof => break,
+        }
+    }
+    packets
+}
+
+fn drain_until_end(player: &mut AudioPlayer, limit: usize) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    while player.current_track().is_some() && frames.len() < limit {
+        if let Some(frame) = player.provide_opus_frame() {
+            frames.push(frame);
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    frames
+}
+
+#[test]
+fn opus_passthrough_forwards_source_packets_until_volume_changes() {
+    let expected = raw_opus_packets();
+    assert!(expected.len() >= 50);
+    assert!(expected.iter().all(|packet| packet.len() > 1));
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut player = AudioPlayer::new(
+        "session".into(),
+        "999".into(),
+        Arc::new(HashMap::new()),
+        tx,
+        5000,
+        10,
+    )
+    .unwrap();
+    player
+        .play(
+            test_track(1000),
+            Box::new(Cursor::new(OPUS_WEBM.to_vec())),
+            Some("webm"),
+            None,
+            None,
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+
+    let mut sent = Vec::new();
+    for _ in 0..5 {
+        let frame = loop {
+            if let Some(frame) = player.provide_opus_frame() {
+                break frame;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        sent.push(frame);
+    }
+    assert_eq!(sent, expected[..5]);
+
+    player.set_volume(80);
+    sent.extend(drain_until_end(&mut player, 200));
+    assert_eq!(sent.len(), expected.len());
+    assert_eq!(sent[..5], expected[..5]);
+    assert_ne!(sent[5..], expected[5..]);
+
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        PlayerEvent::TrackEnd {
+            reason: AudioTrackEndReason::Finished,
+            ..
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::TrackException { .. }))
+    );
+}
+
+#[test]
+fn opus_passthrough_seeks_and_falls_back_when_filters_are_enabled() {
+    let webm = OPUS_WEBM.to_vec();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut player = AudioPlayer::new(
+        "session".into(),
+        "999".into(),
+        Arc::new(HashMap::new()),
+        tx,
+        5000,
+        10,
+    )
+    .unwrap();
+    player
+        .play(
+            test_track(1000),
+            Box::new(Cursor::new(webm)),
+            Some("webm"),
+            None,
+            None,
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+
+    let first = loop {
+        if let Some(frame) = player.provide_opus_frame() {
+            break frame;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(first.len() > 1);
+
+    player.seek(100).unwrap();
+    player.set_filters(Filters {
+        volume: Omissible::Present(0.5),
+        ..Filters::default()
+    });
+    let sent = drain_until_end(&mut player, 200);
+    assert!(!sent.is_empty());
     let events = collect_events(&mut rx);
     assert!(events.iter().any(|event| matches!(
         event,

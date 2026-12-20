@@ -1,4 +1,4 @@
-use crate::decoder::{AnyDecoder, AudioDecodeError, OpusFrameEncoder, open_decoder};
+use crate::decoder::{AnyDecoder, AudioDecodeError, NextFrame, OpusFrameEncoder, open_decoder};
 use crate::filters::{DspPluginFactory, FilterChain};
 use crate::format::{FRAME_DURATION_MS, FRAME_SAMPLES, PcmBuffer};
 use cantus_protocol::{AudioTrackEndReason, Exception, Filters, PlayerState, Severity, Track};
@@ -739,6 +739,26 @@ fn drain_worker_controls(
     true
 }
 
+fn emit_passthrough_frame(
+    opus: Vec<u8>,
+    frames: &SyncSender<WorkerOutput>,
+    position_ms: &mut u64,
+    epoch: u64,
+) -> bool {
+    if frames
+        .send(WorkerOutput::Frame {
+            opus,
+            position_ms: *position_ms,
+            epoch,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    *position_ms = position_ms.saturating_add(FRAME_DURATION_MS);
+    true
+}
+
 fn emit_decoded_frame(
     pcm: &mut PcmBuffer,
     volume: i32,
@@ -858,8 +878,15 @@ fn decode_worker(
             continue;
         }
 
-        match decoder.read_frame(&mut pcm) {
-            Ok(true) => {
+        let passthrough_allowed = volume == 100 && !filters.is_enabled();
+        match decoder.read_next(&mut pcm, passthrough_allowed) {
+            Ok(NextFrame::Opus(opus)) => {
+                stuck = 0;
+                if !emit_passthrough_frame(opus, frames, &mut position_ms, epoch) {
+                    return;
+                }
+            }
+            Ok(NextFrame::Pcm) => {
                 stuck = 0;
                 if !emit_decoded_frame(
                     &mut pcm,
@@ -873,7 +900,7 @@ fn decode_worker(
                     return;
                 }
             }
-            Ok(false) => {
+            Ok(NextFrame::Eof) => {
                 if frames.send(WorkerOutput::End { epoch }).is_err() {
                     return;
                 }
