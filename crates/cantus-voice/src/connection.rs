@@ -25,6 +25,10 @@ use tracing::{debug, error, info, trace, warn};
 
 const DAVE_SLOW_EVENT_MS: u64 = 500;
 
+const fn is_normal_close_code(code: u16) -> bool {
+    matches!(code, 1000 | 4006 | 4014 | 4022)
+}
+
 pub struct VoiceConnection {
     guild_id: String,
     connected: Arc<AtomicBool>,
@@ -648,7 +652,11 @@ async fn handle_ws_msg(
             let (code, reason) = frame.map_or((1000, String::new()), |f| {
                 (f.code.into(), f.reason.to_string())
             });
-            warn!(guild_id = %ctx.guild_id, code, reason = %reason, "voice websocket closed by remote");
+            if is_normal_close_code(code) {
+                info!(guild_id = %ctx.guild_id, code, reason = %reason, "voice websocket closed by remote");
+            } else {
+                warn!(guild_id = %ctx.guild_id, code, reason = %reason, "voice websocket closed by remote");
+            }
             let _ = events_tx.send(VoiceEvent::WebSocketClosed {
                 session_id: ctx.session_id.to_string(),
                 guild_id: ctx.guild_id.to_string(),
@@ -840,7 +848,7 @@ fn send_dave_outgoing(out_tx: &mpsc::UnboundedSender<WsMessage>, items: Vec<Dave
 
 #[cfg(test)]
 mod tests {
-    use super::{udp_endpoints, voice_ws_url};
+    use super::{is_normal_close_code, udp_endpoints, voice_ws_url};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
     #[test]
@@ -894,6 +902,16 @@ mod tests {
             SocketAddr::new(IpAddr::V6("2001:db8::5".parse().unwrap()), 50000)
         );
         assert_eq!(bind, SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+    }
+
+    #[test]
+    fn normal_voice_close_codes_are_expected() {
+        assert!(is_normal_close_code(1000));
+        assert!(is_normal_close_code(4006));
+        assert!(is_normal_close_code(4014));
+        assert!(is_normal_close_code(4022));
+        assert!(!is_normal_close_code(1006));
+        assert!(!is_normal_close_code(4004));
     }
 
     #[test]

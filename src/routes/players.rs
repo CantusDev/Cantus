@@ -561,9 +561,9 @@ pub(super) async fn update_player(
         && !gp
             .voice_conn
             .as_ref()
-            .is_some_and(cantus_voice::VoiceConnection::is_connected)
+            .is_some_and(cantus_voice::VoiceConnection::is_active)
     {
-        warn!(guild_id = %guild_id, "track is playing but voice connection is not ready yet");
+        warn!(guild_id = %guild_id, "track is playing but voice connection is not active");
     }
     let proto = gp.to_protocol_player();
     drop(sess);
