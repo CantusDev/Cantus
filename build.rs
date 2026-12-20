@@ -1,8 +1,8 @@
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn git(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(program).args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -15,9 +15,16 @@ fn git(args: &[&str]) -> Option<String> {
     }
 }
 
+fn git(args: &[&str]) -> Option<String> {
+    command_output("git", args)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=.git/HEAD");
+    let git_dir = git(&["rev-parse", "--absolute-git-dir"]).unwrap_or_else(|| ".git".into());
+    for path in ["HEAD", "packed-refs", "refs/heads", "refs/tags"] {
+        println!("cargo:rerun-if-changed={git_dir}/{path}");
+    }
 
     let build_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -34,5 +41,8 @@ fn main() {
         && let Ok(secs) = seconds.parse::<u128>()
     {
         println!("cargo:rustc-env=CANTUS_GIT_COMMIT_TIME_MS={}", secs * 1000);
+    }
+    if let Some(rustc) = command_output("rustc", &["--version"]) {
+        println!("cargo:rustc-env=CANTUS_RUSTC_VERSION={rustc}");
     }
 }

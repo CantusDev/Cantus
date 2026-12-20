@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::info;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -243,25 +245,250 @@ fn load_config_or_exit() -> (config::AppConfig, Vec<String>) {
     }
 }
 
+const STARTUP_ASCII: &str = r"   ___            _
+  / __\__ _ _ __ | |_ _   _ ___
+ / /  / _` | '_ \| __| | | / __|
+/ /__| (_| | | | | |_| |_| \__ \
+\____/\__,_|_| |_|\__|\__,_|___/";
+const BANNER_CONSOLE_TARGET: &str = "cantus::banner";
+const BANNER_FILE_TARGET: &str = "cantus::banner_file";
+
+struct BannerStyle {
+    reset: &'static str,
+    bold: &'static str,
+    cyan: &'static str,
+    green: &'static str,
+    dim: &'static str,
+}
+
+const COLOR_BANNER: BannerStyle = BannerStyle {
+    reset: "\x1b[0m",
+    bold: "\x1b[1m",
+    cyan: "\x1b[1;36m",
+    green: "\x1b[1;32m",
+    dim: "\x1b[2m",
+};
+
+const PLAIN_BANNER: BannerStyle = BannerStyle {
+    reset: "",
+    bold: "",
+    cyan: "",
+    green: "",
+    dim: "",
+};
+
+fn is_not_banner(meta: &tracing::Metadata<'_>) -> bool {
+    meta.target() != BANNER_CONSOLE_TARGET && meta.target() != BANNER_FILE_TARGET
+}
+
+fn is_console_banner(meta: &tracing::Metadata<'_>) -> bool {
+    meta.target() == BANNER_CONSOLE_TARGET
+}
+
+fn is_file_banner(meta: &tracing::Metadata<'_>) -> bool {
+    meta.target() == BANNER_FILE_TARGET
+}
+
+fn format_timestamp_ms(ms: u64) -> String {
+    if ms == 0 {
+        return "unknown".to_string();
+    }
+    let secs = ms / 1000;
+    let days = secs / 86_400;
+    let time = secs % 86_400;
+    let hour = time / 3600;
+    let minute = (time % 3600) / 60;
+    let second = time % 60;
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+fn format_total_memory(bytes: u64) -> String {
+    let mib = bytes / (1024 * 1024);
+    if mib >= 1024 {
+        format!("{}.{} GiB", mib / 1024, (mib % 1024) * 10 / 1024)
+    } else {
+        format!("{mib} MiB")
+    }
+}
+
+fn total_memory_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kib = line.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(kib * 1024)
+}
+
+struct BannerData {
+    version: &'static str,
+    git_branch: &'static str,
+    git_commit: &'static str,
+    commit_time: String,
+    build_time: String,
+    rustc: &'static str,
+    os: &'static str,
+    arch: &'static str,
+    pid: u32,
+    cores: usize,
+    ram: String,
+    cwd: String,
+    plugins: String,
+    sources: String,
+}
+
+impl BannerData {
+    fn collect(plugin_host: &PluginHost, sources: &SourceManagerRegistry) -> Self {
+        let mut plugins: Vec<String> = plugin_host
+            .plugin_infos
+            .iter()
+            .map(|p| format!("{} {}", p.name, p.version))
+            .collect();
+        plugins.sort_unstable();
+        let source_names = sources.source_names();
+        Self {
+            version: env!("CARGO_PKG_VERSION"),
+            git_branch: option_env!("CANTUS_GIT_BRANCH").unwrap_or("unknown"),
+            git_commit: option_env!("CANTUS_GIT_COMMIT").unwrap_or("unknown"),
+            commit_time: format_timestamp_ms(
+                option_env!("CANTUS_GIT_COMMIT_TIME_MS")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            ),
+            build_time: format_timestamp_ms(
+                option_env!("CANTUS_BUILD_TIME_MS")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            ),
+            rustc: option_env!("CANTUS_RUSTC_VERSION").unwrap_or("unknown"),
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            pid: std::process::id(),
+            cores: std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+            ram: total_memory_bytes().map_or_else(|| "unknown".to_string(), format_total_memory),
+            cwd: std::env::current_dir()
+                .map_or_else(|_| "unknown".to_string(), |p| p.display().to_string()),
+            plugins: plugins.join(", "),
+            sources: source_names.join(", "),
+        }
+    }
+
+    fn render(&self, style: &BannerStyle) -> String {
+        let BannerStyle {
+            reset,
+            bold,
+            cyan,
+            green,
+            dim,
+        } = style;
+        let plugins = if self.plugins.is_empty() {
+            format!("{dim}(none){reset}")
+        } else {
+            self.plugins.clone()
+        };
+        let sources = if self.sources.is_empty() {
+            format!("{dim}(none){reset}")
+        } else {
+            self.sources.clone()
+        };
+        let version = self.version;
+        let git_branch = self.git_branch;
+        let git_commit = self.git_commit;
+        let commit_time = &self.commit_time;
+        let build_time = &self.build_time;
+        let rustc = self.rustc;
+        let os = self.os;
+        let arch = self.arch;
+        let pid = self.pid;
+        let cores = self.cores;
+        let ram = &self.ram;
+        let cwd = &self.cwd;
+        format!(
+            "{cyan}{STARTUP_ASCII}{reset}\n\
+             \n\
+             \x20 {bold}Cantus{reset} v{version}\n\
+             \x20 {green}Git{reset}      {git_branch} @ {git_commit} ({commit_time})\n\
+             \x20 {green}Build{reset}    {build_time}\n\
+             \n\
+             \x20 {bold}Environment{reset}\n\
+             \x20   {green}OS{reset}       {os} {arch}\n\
+             \x20   {green}Rust{reset}     {rustc}\n\
+             \x20   {green}PID{reset}      {pid}\n\
+             \x20   {green}CPU{reset}      {cores} cores\n\
+             \x20   {green}RAM{reset}      {ram}\n\
+             \x20   {green}CWD{reset}      {cwd}\n\
+             \n\
+             \x20 {bold}Plugins{reset}  {plugins}\n\
+             \x20 {bold}Sources{reset}  {sources}"
+        )
+    }
+}
+
+fn log_startup_banner(plugin_host: &PluginHost, sources: &SourceManagerRegistry) {
+    let banner = BannerData::collect(plugin_host, sources);
+    info!(
+        target: BANNER_CONSOLE_TARGET,
+        "{}",
+        banner.render(&COLOR_BANNER)
+    );
+    info!(
+        target: BANNER_FILE_TARGET,
+        "{}",
+        banner.render(&PLAIN_BANNER)
+    );
+}
+
+fn init_tracing(cfg: &config::AppConfig) -> tracing_appender::non_blocking::WorkerGuard {
+    let file_appender = tracing_appender::rolling::daily("logs", "cantus.log");
+    let (file_writer, log_guard) = tracing_appender::non_blocking(file_appender);
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| cfg.log_filter().into());
+    let banner_file_writer = file_writer.clone();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi_sanitization(true)
+                .with_filter(env_filter.clone())
+                .with_filter(filter_fn(is_not_banner)),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi_sanitization(false)
+                .with_filter(filter_fn(is_console_banner)),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_ansi_sanitization(true)
+                .with_writer(file_writer)
+                .with_filter(env_filter)
+                .with_filter(filter_fn(is_not_banner)),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_ansi_sanitization(true)
+                .with_writer(banner_file_writer)
+                .with_filter(filter_fn(is_file_banner)),
+        )
+        .init();
+    log_guard
+}
+
 async fn async_main() {
     let _ = std::fs::create_dir_all("plugins");
     let _ = std::fs::create_dir_all("logs");
 
     let (cfg, config_warnings) = load_config_or_exit();
 
-    let file_appender = tracing_appender::rolling::daily("logs", "cantus.log");
-    let (file_writer, _log_guard) = tracing_appender::non_blocking(file_appender);
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| cfg.log_filter().into());
-    tracing_subscriber::registry()
-        .with(env_filter)
-        .with(tracing_subscriber::fmt::layer())
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(file_writer),
-        )
-        .init();
+    let _log_guard = init_tracing(&cfg);
 
     for warning in &config_warnings {
         tracing::warn!("{warning}");
@@ -304,6 +531,7 @@ async fn async_main() {
             cfg.http_source_client(),
         )));
     }
+    log_startup_banner(&plugin_host, &sources);
 
     let route_planner = cfg
         .route_planner_config()
@@ -433,6 +661,48 @@ mod tests {
         let cfg: config::AppConfig =
             toml::from_str("[cantus.server.sources]\nnico = false\n").unwrap();
         assert!(!source_enabled(&cfg, &["niconico", "nico"], true));
+    }
+
+    #[test]
+    fn formats_utc_timestamp() {
+        assert_eq!(format_timestamp_ms(0), "unknown");
+        assert_eq!(format_timestamp_ms(1_000), "1970-01-01 00:00:01 UTC");
+        assert_eq!(
+            format_timestamp_ms(1_797_785_618_000),
+            "2026-12-20 16:53:38 UTC"
+        );
+    }
+
+    #[test]
+    fn plain_banner_has_no_ansi_escapes() {
+        let banner = BannerData {
+            version: "0.1.0",
+            git_branch: "master",
+            git_commit: "abc1234",
+            commit_time: "2026-12-20 16:53:38 UTC".to_string(),
+            build_time: "2026-12-20 17:12:27 UTC".to_string(),
+            rustc: "rustc 1.98.0",
+            os: "linux",
+            arch: "x86_64",
+            pid: 42,
+            cores: 4,
+            ram: "8.0 GiB".to_string(),
+            cwd: "/tmp/cantus".to_string(),
+            plugins: "cantus-yt 0.1.0".to_string(),
+            sources: "http".to_string(),
+        };
+        let plain = banner.render(&PLAIN_BANNER);
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("master @ abc1234"));
+        let colored = banner.render(&COLOR_BANNER);
+        assert!(colored.contains("\x1b[1;36m"));
+    }
+
+    #[test]
+    fn formats_total_memory() {
+        assert_eq!(format_total_memory(0), "0 MiB");
+        assert_eq!(format_total_memory(512 * 1024 * 1024), "512 MiB");
+        assert_eq!(format_total_memory(1536 * 1024 * 1024), "1.5 GiB");
     }
 
     #[test]
