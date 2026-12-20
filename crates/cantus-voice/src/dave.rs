@@ -1,5 +1,5 @@
 use cantus_audio::SILENCE_OPUS_FRAME;
-use davey::{DAVE_PROTOCOL_VERSION, DaveSession, ProposalsOperationType};
+use davey::{DAVE_PROTOCOL_VERSION, DaveSession, ProposalsOperationType, SessionStatus};
 use serde_json::json;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -150,7 +150,15 @@ impl DaveManager {
             transition_id, protocol_version, "received DAVE prepare transition"
         );
         if let Some(session) = &mut self.session {
-            if let Err(e) = session.prepare_transition(transition_id, protocol_version) {
+            // A sole-member reset (or initial group creation) has no established
+            // group yet. Keep any previous ratchet active until the new group is
+            // committed; otherwise every reset drops playback to silence.
+            let sole_member_reset = transition_id == 0
+                && protocol_version > 0
+                && session.status() != SessionStatus::ACTIVE;
+            if !sole_member_reset
+                && let Err(e) = session.prepare_transition(transition_id, protocol_version)
+            {
                 warn!(
                     guild_id = self.guild_id,
                     transition_id,

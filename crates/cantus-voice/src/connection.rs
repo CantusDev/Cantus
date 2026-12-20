@@ -6,6 +6,7 @@ use crate::gateway::{
     GatewayPayload, HelloData, IdentifyData, ReadyData, SessionDescriptionData, VoiceEvent,
 };
 use crate::rtp_pacer::{PacerTask, RtpPacerParams, spawn_rtp_pacer};
+use bytes::Bytes;
 use cantus_audio::SharedAudioPlayer;
 use cantus_protocol::VoiceState;
 use futures_util::{SinkExt, StreamExt};
@@ -14,12 +15,15 @@ use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, error, info, trace, warn};
+
+const DAVE_SLOW_EVENT_MS: u64 = 500;
 
 pub struct VoiceConnection {
     guild_id: String,
@@ -254,6 +258,7 @@ struct VoiceSessionCtx<'a> {
     guild_id: &'a str,
     player: &'a SharedAudioPlayer,
     dave: &'a Arc<Mutex<DaveManager>>,
+    dave_dispatch: &'a DaveDispatcher,
     connected: &'a AtomicBool,
     speaking_active: &'a Arc<AtomicBool>,
     out_tx: &'a mpsc::UnboundedSender<WsMessage>,
@@ -313,70 +318,146 @@ fn handle_session_description_op(
     true
 }
 
-async fn handle_dave_json_op(
-    guild_id: &str,
-    dave: &Arc<Mutex<DaveManager>>,
-    out_tx: &mpsc::UnboundedSender<WsMessage>,
-    op: u8,
-    d: &Value,
-) {
-    let dave = Arc::clone(dave);
-    let d = d.clone();
-    let started = Instant::now();
-    let outgoing = match tokio::task::spawn_blocking(move || {
-        let u16_field =
-            |k: &str| u16::try_from(d.get(k).and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0);
-        let mut guard = dave.lock();
-        match op {
-            11 => {
-                if let Some(ids) = d.get("user_ids").and_then(Value::as_array) {
-                    for id in ids {
-                        if let Some(uid) = id.as_str().and_then(|s| s.parse::<u64>().ok()) {
-                            guard.add_user(uid);
+enum DaveEvent {
+    Json { op: u8, d: Value },
+    Binary(Bytes),
+}
+
+fn process_dave_event(dave: &Mutex<DaveManager>, event: DaveEvent) -> Vec<DaveOutgoing> {
+    let mut guard = dave.lock();
+    match event {
+        DaveEvent::Json { op, d } => {
+            let u16_field =
+                |k: &str| u16::try_from(d.get(k).and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0);
+            match op {
+                11 => {
+                    if let Some(ids) = d.get("user_ids").and_then(Value::as_array) {
+                        for id in ids {
+                            if let Some(uid) = id.as_str().and_then(|s| s.parse::<u64>().ok()) {
+                                guard.add_user(uid);
+                            }
                         }
                     }
+                    Vec::new()
                 }
-                Vec::new()
-            }
-            13 => {
-                if let Some(uid) = d
-                    .get("user_id")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    guard.remove_user(uid);
+                13 => {
+                    if let Some(uid) = d
+                        .get("user_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        guard.remove_user(uid);
+                    }
+                    Vec::new()
                 }
-                Vec::new()
+                21 => guard.on_prepare_transition(
+                    u16_field("transition_id"),
+                    u16_field("protocol_version"),
+                ),
+                22 => {
+                    guard.on_execute_transition(u16_field("transition_id"));
+                    Vec::new()
+                }
+                24 => {
+                    let epoch = d.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+                    guard.on_prepare_epoch(epoch, u16_field("protocol_version"))
+                }
+                _ => Vec::new(),
             }
-            21 => guard
-                .on_prepare_transition(u16_field("transition_id"), u16_field("protocol_version")),
-            22 => {
-                guard.on_execute_transition(u16_field("transition_id"));
-                Vec::new()
-            }
-            24 => {
-                let epoch = d.get("epoch").and_then(Value::as_u64).unwrap_or(0);
-                guard.on_prepare_epoch(epoch, u16_field("protocol_version"))
-            }
-            _ => Vec::new(),
         }
-    })
-    .await
-    {
-        Ok(outgoing) => outgoing,
-        Err(error) => {
-            warn!(guild_id, op, %error, "DAVE json event worker failed");
-            Vec::new()
-        }
+        DaveEvent::Binary(bytes) => guard.on_binary_frame(&bytes),
+    }
+}
+
+fn handle_dave_event(
+    guild_id: &str,
+    dave: &Mutex<DaveManager>,
+    out_tx: &mpsc::UnboundedSender<WsMessage>,
+    event: DaveEvent,
+) {
+    let started = Instant::now();
+    let json_op = match &event {
+        DaveEvent::Json { op, .. } => Some(*op),
+        DaveEvent::Binary(_) => None,
     };
+    let outgoing = process_dave_event(dave, event);
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if elapsed_ms >= 100 {
-        warn!(
-            guild_id,
-            op, elapsed_ms, "DAVE json event processing was slow"
-        );
+    if elapsed_ms >= DAVE_SLOW_EVENT_MS {
+        if let Some(op) = json_op {
+            warn!(
+                guild_id,
+                op, elapsed_ms, "DAVE json event processing was slow"
+            );
+        } else {
+            warn!(
+                guild_id,
+                elapsed_ms, "DAVE binary event processing was slow"
+            );
+        }
     }
     send_dave_outgoing(out_tx, outgoing);
+}
+
+/// Serializes all DAVE JSON and binary events on one blocking worker thread so
+/// MLS handshakes never run on a runtime thread or race each other out of order.
+struct DaveDispatcher {
+    tx: Option<std_mpsc::Sender<DaveEvent>>,
+    dave: Arc<Mutex<DaveManager>>,
+    out_tx: mpsc::UnboundedSender<WsMessage>,
+    guild_id: String,
+}
+
+impl DaveDispatcher {
+    fn spawn(
+        dave: &Arc<Mutex<DaveManager>>,
+        out_tx: &mpsc::UnboundedSender<WsMessage>,
+        guild_id: &str,
+    ) -> Self {
+        let dave = Arc::clone(dave);
+        let out_tx = out_tx.clone();
+        let guild_id = guild_id.to_string();
+        let (tx, rx) = std_mpsc::channel::<DaveEvent>();
+        let worker_dave = Arc::clone(&dave);
+        let worker_out = out_tx.clone();
+        let worker_guild = guild_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("cantus-dave".into())
+            .spawn(move || {
+                while let Ok(event) = rx.recv() {
+                    handle_dave_event(&worker_guild, &worker_dave, &worker_out, event);
+                }
+            });
+        let tx = match spawned {
+            Ok(_) => Some(tx),
+            Err(error) => {
+                warn!(
+                    guild_id = %guild_id,
+                    %error,
+                    "failed to spawn DAVE worker; processing inline"
+                );
+                None
+            }
+        };
+        Self {
+            tx,
+            dave,
+            out_tx,
+            guild_id,
+        }
+    }
+
+    fn dispatch(&self, event: DaveEvent) {
+        if let Some(tx) = &self.tx {
+            match tx.send(event) {
+                Ok(()) => return,
+                Err(std_mpsc::SendError(event)) => {
+                    handle_dave_event(&self.guild_id, &self.dave, &self.out_tx, event);
+                    return;
+                }
+            }
+        }
+        handle_dave_event(&self.guild_id, &self.dave, &self.out_tx, event);
+    }
 }
 
 type VoiceWsStream =
@@ -535,7 +616,10 @@ async fn handle_text_payload(
             }
         }
         11 | 13 | 21 | 22 | 24 => {
-            handle_dave_json_op(ctx.guild_id, ctx.dave, ctx.out_tx, payload.op, &payload.d).await;
+            ctx.dave_dispatch.dispatch(DaveEvent::Json {
+                op: payload.op,
+                d: payload.d,
+            });
         }
         _ => {
             debug!(guild_id = %ctx.guild_id, op = payload.op, "received voice gateway op");
@@ -557,24 +641,7 @@ async fn handle_ws_msg(
             if bin.len() >= 3 {
                 trace!(guild_id = %ctx.guild_id, op = bin[2], len = bin.len(), "voice binary DAVE frame");
             }
-            let dave = Arc::clone(ctx.dave);
-            let started = Instant::now();
-            let outgoing = match tokio::task::spawn_blocking(move || {
-                dave.lock().on_binary_frame(&bin)
-            })
-            .await
-            {
-                Ok(outgoing) => outgoing,
-                Err(error) => {
-                    warn!(guild_id = %ctx.guild_id, %error, "DAVE binary event worker failed");
-                    Vec::new()
-                }
-            };
-            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if elapsed_ms >= 100 {
-                warn!(guild_id = %ctx.guild_id, elapsed_ms, "DAVE binary event processing was slow");
-            }
-            send_dave_outgoing(ctx.out_tx, outgoing);
+            ctx.dave_dispatch.dispatch(DaveEvent::Binary(bin));
             true
         }
         Ok(WsMessage::Close(frame)) => {
@@ -684,6 +751,7 @@ async fn run_voice_session(config: VoiceSessionConfig) {
 
     let (out_tx, out_rx) = mpsc::unbounded_channel::<WsMessage>();
     let writer_task = tokio::spawn(run_ws_writer(ws_tx, out_rx));
+    let dave_dispatch = DaveDispatcher::spawn(&dave, &out_tx, &config.guild_id);
 
     let mut hb_timer = tokio::time::interval(Duration::from_secs(30));
     hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -740,6 +808,7 @@ async fn run_voice_session(config: VoiceSessionConfig) {
                     guild_id: &config.guild_id,
                     player: &config.player,
                     dave: &dave,
+                    dave_dispatch: &dave_dispatch,
                     connected: &config.connected,
                     speaking_active: &speaking_active,
                     out_tx: &out_tx,

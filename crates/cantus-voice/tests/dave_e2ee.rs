@@ -237,6 +237,24 @@ fn dave_manager_ignores_commit_without_queued_proposals_and_keeps_ratchet() {
 }
 
 #[test]
+fn dave_manager_keeps_ratchet_across_sole_member_reset() {
+    let (mut a, _b) = establish_pair(USER_A, USER_B, 1);
+    let opus = [0xf8, 0xff, 0xfe, 0x01, 0x02];
+    let encrypted = a.encrypt_audio_frame(&opus);
+    assert_ne!(encrypted.as_ref(), &opus[..]);
+
+    let out = a.on_prepare_epoch(1, 1);
+    let _key_package = expect_key_package(&out);
+    assert_eq!(a.on_prepare_transition(0, 1), Vec::new());
+    assert!(
+        a.is_e2ee_active(),
+        "sole-member reset must keep the previous ratchet until a new group is committed"
+    );
+    let encrypted = a.encrypt_audio_frame(&opus);
+    assert_ne!(encrypted.as_ref(), &opus[..]);
+}
+
+#[test]
 fn dave_manager_reports_invalid_welcome_and_resends_key_package() {
     let sender = TestExternalSender::new(GROUP_ID);
     let mut mgr = DaveManager::new(USER_A, GROUP_ID);
