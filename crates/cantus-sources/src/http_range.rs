@@ -18,6 +18,14 @@ const READ_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 5;
+/// Bounded Range requests stay within 1 MiB so signed media URLs that reject
+/// open-ended ranges still stream in chunks.
+const RANGE_CHUNK_BYTES: u64 = 1024 * 1024;
+
+fn range_header(start: u64) -> String {
+    let end = start.saturating_add(RANGE_CHUNK_BYTES).saturating_sub(1);
+    format!("bytes={start}-{end}")
+}
 
 enum FetchEvent {
     Data(Vec<u8>),
@@ -56,7 +64,7 @@ impl HttpRangeSource {
         url: String,
         headers: Vec<(String, String)>,
     ) -> Result<Self, SourceError> {
-        let mut request = http.get(&url).header(RANGE, "bytes=0-");
+        let mut request = http.get(&url).header(RANGE, range_header(0));
         for (key, value) in &headers {
             request = request.header(key.as_str(), value.as_str());
         }
@@ -397,11 +405,69 @@ async fn pump_stream(
                 tracing::warn!(error = %error, position = *start, "HTTP stream chunk failed");
                 return PumpOutcome::Interrupted;
             }
-            None => {
+            None => return PumpOutcome::Finished,
+        }
+    }
+}
+
+async fn request_range(
+    http: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    start: u64,
+    tx: &SyncSender<FetchEvent>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Option<Response> {
+    let mut failures = 0u32;
+    loop {
+        if *cancel.borrow() {
+            return None;
+        }
+        let mut request = http.get(url).header(RANGE, range_header(start));
+        for (key, value) in headers {
+            request = request.header(key.as_str(), value.as_str());
+        }
+        match tokio::time::timeout(REQUEST_TIMEOUT, request.send()).await {
+            Ok(Ok(response)) if response.status().is_success() => return Some(response),
+            Ok(Ok(response)) if response.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
                 send_event(tx, cancel, FetchEvent::Eof).await;
-                return PumpOutcome::Finished;
+                return None;
+            }
+            Ok(Ok(response)) => {
+                tracing::warn!(status = %response.status(), position = start, "HTTP range request failed");
+                failures += 1;
+                if failures >= MAX_ATTEMPTS {
+                    send_event(
+                        tx,
+                        cancel,
+                        FetchEvent::Error(format!("HTTP {}", response.status())),
+                    )
+                    .await;
+                    return None;
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, position = start, "HTTP range request error");
+                failures += 1;
+                if failures >= MAX_ATTEMPTS {
+                    send_event(tx, cancel, FetchEvent::Error(error.to_string())).await;
+                    return None;
+                }
+            }
+            Err(_) => {
+                failures += 1;
+                if failures >= MAX_ATTEMPTS {
+                    send_event(
+                        tx,
+                        cancel,
+                        FetchEvent::Error("HTTP range request timed out".into()),
+                    )
+                    .await;
+                    return None;
+                }
             }
         }
+        tokio::time::sleep(backoff(failures)).await;
     }
 }
 
@@ -422,61 +488,43 @@ async fn run_fetcher(
         let response = if let Some(response) = initial.take() {
             response
         } else {
-            let mut request = http.get(&url).header(RANGE, format!("bytes={start}-"));
-            for (key, value) in &headers {
-                request = request.header(key.as_str(), value.as_str());
-            }
-            match tokio::time::timeout(REQUEST_TIMEOUT, request.send()).await {
-                Ok(Ok(response)) if response.status().is_success() => response,
-                Ok(Ok(response)) if response.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
+            let Some(response) =
+                request_range(&http, &url, &headers, start, &tx, &mut cancel).await
+            else {
+                return;
+            };
+            response
+        };
+
+        let partial = response.status() == StatusCode::PARTIAL_CONTENT;
+        let total = total_bytes(&response);
+        let before = start;
+        match pump_stream(response, &mut start, &tx, &mut cancel).await {
+            PumpOutcome::Cancelled => return,
+            PumpOutcome::Finished => {
+                let exhausted = total.is_some_and(|total| start >= total);
+                if start > before {
+                    failures = 0;
+                }
+                if !partial || exhausted {
                     send_event(&tx, &mut cancel, FetchEvent::Eof).await;
                     return;
                 }
-                Ok(Ok(response)) => {
-                    tracing::warn!(status = %response.status(), position = start, "HTTP range request failed");
+                if start == before {
                     failures += 1;
                     if failures >= MAX_ATTEMPTS {
                         send_event(
                             &tx,
                             &mut cancel,
-                            FetchEvent::Error(format!("HTTP {}", response.status())),
+                            FetchEvent::Error("HTTP range request returned no data".into()),
                         )
                         .await;
                         return;
                     }
                     tokio::time::sleep(backoff(failures)).await;
-                    continue;
                 }
-                Ok(Err(error)) => {
-                    tracing::warn!(error = %error, position = start, "HTTP range request error");
-                    failures += 1;
-                    if failures >= MAX_ATTEMPTS {
-                        send_event(&tx, &mut cancel, FetchEvent::Error(error.to_string())).await;
-                        return;
-                    }
-                    tokio::time::sleep(backoff(failures)).await;
-                    continue;
-                }
-                Err(_) => {
-                    failures += 1;
-                    if failures >= MAX_ATTEMPTS {
-                        send_event(
-                            &tx,
-                            &mut cancel,
-                            FetchEvent::Error("HTTP range request timed out".into()),
-                        )
-                        .await;
-                        return;
-                    }
-                    tokio::time::sleep(backoff(failures)).await;
-                    continue;
-                }
+                continue;
             }
-        };
-
-        failures = 0;
-        match pump_stream(response, &mut start, &tx, &mut cancel).await {
-            PumpOutcome::Finished | PumpOutcome::Cancelled => return,
             PumpOutcome::Interrupted => {}
         }
         failures += 1;

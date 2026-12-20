@@ -222,3 +222,89 @@ async fn forward_seek_reuses_the_open_stream() {
         "forward seek within the skip bound must reuse the stream"
     );
 }
+
+async fn respond_bounded(mut stream: TcpStream, data: Arc<Vec<u8>>, requests: Arc<AtomicUsize>) {
+    requests.fetch_add(1, Ordering::Relaxed);
+    let mut request = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        let Ok(n) = stream.read(&mut buf).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        request.extend_from_slice(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(&request);
+    let range = text
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("range:"))
+        .and_then(|line| line.split_once('='))
+        .map(|(_, value)| value.trim());
+    let Some((start, end)) = range.and_then(|value| value.split_once('-')) else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await;
+        return;
+    };
+    let Ok(start) = start.trim().parse::<usize>() else {
+        return;
+    };
+    let Some(end) = end.trim().parse::<usize>().ok() else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    let end = end.min(data.len().saturating_sub(1));
+    if start > end || start >= data.len() {
+        let _ = stream
+            .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
+    let body = &data[start..=end];
+    let header = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        data.len(),
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.shutdown().await;
+}
+
+async fn start_bounded_server(data: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let data = Arc::new(data);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let data = Arc::clone(&data);
+            let requests = Arc::clone(&counter);
+            tokio::spawn(respond_bounded(stream, data, requests));
+        }
+    });
+    (format!("http://{addr}/audio.wav"), requests)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn range_source_streams_bounded_chunks_when_open_range_is_rejected() {
+    let wav = make_wav(6500);
+    let (url, requests) = start_bounded_server(wav.clone()).await;
+    let mut source = HttpRangeSource::open(reqwest::Client::new(), url, Vec::new())
+        .await
+        .unwrap();
+
+    assert_eq!(source.byte_len(), Some(u64::try_from(wav.len()).unwrap()));
+    let mut got = vec![0u8; wav.len()];
+    source.read_exact(&mut got).unwrap();
+    assert_eq!(got, wav);
+    assert!(requests.load(Ordering::Relaxed) >= 2);
+}
