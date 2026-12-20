@@ -16,11 +16,11 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(target_os = "linux")]
 const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
-const PROCESS_SPIKE_PERCENT: f64 = 50.0;
+const PROCESS_SPIKE_PERCENT: f64 = 25.0;
 #[cfg(target_os = "linux")]
-const THREAD_SPIKE_PERCENT: f64 = 25.0;
+const THREAD_SPIKE_PERCENT: f64 = 10.0;
 #[cfg(target_os = "linux")]
-const RUNTIME_LAG_WARN_MS: u64 = 500;
+const RUNTIME_LAG_WARN_MS: u64 = 100;
 #[cfg(target_os = "linux")]
 const MAX_REPORTED_THREADS: usize = 8;
 
