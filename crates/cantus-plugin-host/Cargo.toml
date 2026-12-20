@@ -22,4 +22,5 @@ tokio.workspace = true
 tokio-stream.workspace = true
 toml.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
 wasmi.workspace = true
