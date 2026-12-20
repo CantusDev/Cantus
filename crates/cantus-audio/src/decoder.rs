@@ -503,7 +503,7 @@ impl OpusFrameEncoder {
     pub fn new(quality: u8) -> Result<Self, AudioDecodeError> {
         let mut encoder =
             OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)?;
-        encoder.set_bitrate(Bitrate::BitsPerSecond(128_000))?;
+        encoder.set_bitrate(Bitrate::BitsPerSecond(192_000))?;
         let _ = encoder.set_complexity(quality.min(10));
         Ok(Self {
             encoder,
