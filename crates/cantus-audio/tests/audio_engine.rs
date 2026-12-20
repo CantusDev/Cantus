@@ -542,7 +542,10 @@ fn opus_passthrough_seeks_and_falls_back_when_filters_are_enabled() {
         ..Filters::default()
     });
     let sent = drain_until_end(&mut player, 200);
-    assert!(!sent.is_empty());
+    assert!(
+        !sent.is_empty(),
+        "seek with filters should still emit frames"
+    );
     let events = collect_events(&mut rx);
     assert!(events.iter().any(|event| matches!(
         event,
