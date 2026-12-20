@@ -411,7 +411,7 @@ impl BannerData {
         let ram = &self.ram;
         let cwd = &self.cwd;
         format!(
-            "{cyan}{STARTUP_ASCII}{reset}\n\
+            "\n{cyan}{STARTUP_ASCII}{reset}\n\
              \n\
              \x20 {bold}Cantus{reset} v{version}\n\
              \x20 {green}Git{reset}      {git_branch} @ {git_commit} ({commit_time})\n\
@@ -426,7 +426,7 @@ impl BannerData {
              \x20   {green}CWD{reset}      {cwd}\n\
              \n\
              \x20 {bold}Plugins{reset}  {plugins}\n\
-             \x20 {bold}Sources{reset}  {sources}"
+             \x20 {bold}Sources{reset}  {sources}\n"
         )
     }
 }
