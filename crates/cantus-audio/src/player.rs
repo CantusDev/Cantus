@@ -6,11 +6,15 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use symphonia::core::io::MediaSource;
 use tokio::sync::{Notify, mpsc};
 
 const DECODE_AHEAD_FRAMES: usize = 250;
+/// Frames a fresh decode worker may emit immediately before pacing kicks in.
+const DECODE_PREFILL_FRAMES: f64 = 10.0;
+/// Decode-ahead fill rate in frames per second (2x realtime at 50 fps).
+const DECODE_PACE_FRAMES_PER_SEC: f64 = 100.0;
 const FIRST_FRAME_WAIT_MS: u64 = 5;
 const SEEK_ACK_WAIT_MS: u64 = 200;
 
@@ -207,7 +211,6 @@ impl AudioPlayer {
         track_stuck_threshold_ms: u64,
         opus_encoding_quality: u8,
     ) -> Result<Self, AudioDecodeError> {
-        OpusFrameEncoder::new(opus_encoding_quality)?;
         Ok(Self {
             session_id,
             guild_id,
@@ -658,6 +661,122 @@ struct WorkerParams {
     stuck_threshold_frames: u64,
 }
 
+/// Keeps decode-ahead buffering from turning jitter recovery or track start
+/// into a CPU burst. Frames accumulate at [`DECODE_PACE_FRAMES_PER_SEC`]
+/// (above realtime) with a small token bucket, so the 250-frame buffer still
+/// fills smoothly without decoding seconds of audio in one go.
+struct DecodePacer {
+    tokens: f64,
+    last: Instant,
+}
+
+impl DecodePacer {
+    fn new() -> Self {
+        Self {
+            tokens: DECODE_PREFILL_FRAMES,
+            last: Instant::now(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tokens = DECODE_PREFILL_FRAMES;
+        self.last = Instant::now();
+    }
+
+    /// Returns `None` when a frame token was consumed, otherwise how long to
+    /// wait before retrying.
+    fn take(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = elapsed
+            .mul_add(DECODE_PACE_FRAMES_PER_SEC, self.tokens)
+            .min(DECODE_PREFILL_FRAMES);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            None
+        } else {
+            Some(Duration::from_secs_f64(
+                (1.0 - self.tokens) / DECODE_PACE_FRAMES_PER_SEC,
+            ))
+        }
+    }
+}
+
+fn apply_worker_command(
+    command: WorkerCommand,
+    decoder: &mut AnyDecoder,
+    filters: &mut FilterChain,
+    volume: &mut i32,
+    epoch: &mut u64,
+    position_ms: &mut u64,
+    pace: &mut DecodePacer,
+) -> bool {
+    match apply_command(command, decoder, filters, volume, epoch, position_ms) {
+        CommandOutcome::Stop => false,
+        CommandOutcome::SeekApplied => {
+            pace.reset();
+            true
+        }
+        CommandOutcome::Continue | CommandOutcome::SeekFailed => true,
+    }
+}
+
+fn drain_worker_controls(
+    controls: &Receiver<WorkerCommand>,
+    decoder: &mut AnyDecoder,
+    filters: &mut FilterChain,
+    volume: &mut i32,
+    epoch: &mut u64,
+    position_ms: &mut u64,
+    pace: &mut DecodePacer,
+) -> bool {
+    while let Ok(command) = controls.try_recv() {
+        if !apply_worker_command(command, decoder, filters, volume, epoch, position_ms, pace) {
+            return false;
+        }
+    }
+    true
+}
+
+fn emit_decoded_frame(
+    pcm: &mut PcmBuffer,
+    volume: i32,
+    filters: &mut FilterChain,
+    encoder: &mut OpusFrameEncoder,
+    frames: &SyncSender<WorkerOutput>,
+    position_ms: &mut u64,
+    epoch: u64,
+) -> bool {
+    if volume != 100 {
+        let scale = f32::from(i16::try_from(volume).unwrap_or(100)) / 100.0;
+        for channel in &mut pcm.channels {
+            for sample in channel.iter_mut() {
+                *sample *= scale;
+            }
+        }
+    }
+    if filters.is_enabled() {
+        filters.process(&mut pcm.channels, 0, FRAME_SAMPLES);
+    }
+    if let Ok(opus) = encoder.encode_pcm(pcm) {
+        if frames
+            .send(WorkerOutput::Frame {
+                opus,
+                position_ms: *position_ms,
+                epoch,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        *position_ms = position_ms.saturating_add(FRAME_DURATION_MS);
+        true
+    } else {
+        frames.send(WorkerOutput::Loss { epoch }).is_ok()
+    }
+}
+
 fn wait_after_eof(
     decoder: &mut AnyDecoder,
     filters: &mut FilterChain,
@@ -703,57 +822,55 @@ fn decode_worker(
     let mut pcm = PcmBuffer::with_capacity(FRAME_SAMPLES);
     let mut epoch = 1u64;
     let mut stuck = 0u64;
+    let mut pace = DecodePacer::new();
 
     loop {
-        while let Ok(command) = controls.try_recv() {
-            if matches!(
-                apply_command(
-                    command,
-                    &mut decoder,
-                    &mut filters,
-                    &mut volume,
-                    &mut epoch,
-                    &mut position_ms,
-                ),
-                CommandOutcome::Stop
-            ) {
-                return;
+        if !drain_worker_controls(
+            controls,
+            &mut decoder,
+            &mut filters,
+            &mut volume,
+            &mut epoch,
+            &mut position_ms,
+            &mut pace,
+        ) {
+            return;
+        }
+
+        if let Some(wait) = pace.take() {
+            match controls.recv_timeout(wait) {
+                Ok(command) => {
+                    if !apply_worker_command(
+                        command,
+                        &mut decoder,
+                        &mut filters,
+                        &mut volume,
+                        &mut epoch,
+                        &mut position_ms,
+                        &mut pace,
+                    ) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
+            continue;
         }
 
         match decoder.read_frame(&mut pcm) {
             Ok(true) => {
                 stuck = 0;
-                if volume != 100 {
-                    let scale = f32::from(i16::try_from(volume).unwrap_or(100)) / 100.0;
-                    for channel in &mut pcm.channels {
-                        for sample in channel.iter_mut() {
-                            *sample *= scale;
-                        }
-                    }
-                }
-                if filters.is_enabled() {
-                    filters.process(&mut pcm.channels, 0, FRAME_SAMPLES);
-                }
-                match encoder.encode_pcm(&pcm) {
-                    Ok(opus) => {
-                        if frames
-                            .send(WorkerOutput::Frame {
-                                opus,
-                                position_ms,
-                                epoch,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        position_ms = position_ms.saturating_add(FRAME_DURATION_MS);
-                    }
-                    Err(_) => {
-                        if frames.send(WorkerOutput::Loss { epoch }).is_err() {
-                            return;
-                        }
-                    }
+                if !emit_decoded_frame(
+                    &mut pcm,
+                    volume,
+                    &mut filters,
+                    &mut encoder,
+                    frames,
+                    &mut position_ms,
+                    epoch,
+                ) {
+                    return;
                 }
             }
             Ok(false) => {
@@ -771,6 +888,7 @@ fn decode_worker(
                 ) {
                     return;
                 }
+                pace.reset();
             }
             Err(error) => {
                 stuck += 1;
@@ -840,3 +958,72 @@ pub fn spawn_playback_clock(player: &SharedAudioPlayer) {
 }
 
 pub type SharedAudioPlayer = Arc<Mutex<AudioPlayer>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::open_decoder;
+    use crate::format::SAMPLE_RATE;
+    use std::io::Cursor;
+
+    fn make_test_wav(duration_ms: u32) -> Vec<u8> {
+        let samples = SAMPLE_RATE * duration_ms / 1000;
+        let data_size = samples * 4;
+        let mut buf = Vec::with_capacity(44 + usize::try_from(data_size).unwrap());
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_size).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        buf.extend_from_slice(&(SAMPLE_RATE * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        buf.resize(44 + usize::try_from(data_size).unwrap(), 0);
+        buf
+    }
+
+    #[test]
+    fn decode_worker_paces_initial_prefill() {
+        let wav = make_test_wav(3_000);
+        let decoder = open_decoder(
+            Box::new(Cursor::new(wav)),
+            Some("wav"),
+            None,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let (frame_tx, frame_rx) = sync_channel(DECODE_AHEAD_FRAMES);
+        let (control_tx, control_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            decode_worker(
+                WorkerParams {
+                    decoder,
+                    encoder: OpusFrameEncoder::new(10).unwrap(),
+                    filters: FilterChain::default(),
+                    volume: 100,
+                    position_ms: 0,
+                    stuck_threshold_frames: 25,
+                },
+                &frame_tx,
+                &control_rx,
+            );
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        let mut queued = 0usize;
+        while frame_rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert!(queued >= 1, "decode worker must keep frames flowing");
+        assert!(
+            queued <= 40,
+            "decode prefill burst too large: {queued} frames in 150ms"
+        );
+        control_tx.send(WorkerCommand::Stop).unwrap();
+        worker.join().unwrap();
+    }
+}

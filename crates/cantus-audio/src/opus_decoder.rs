@@ -72,7 +72,7 @@ impl AudioDecoder for OpusDecoder {
             self.samples_per_channel = samples_per_channel;
         }
         let samples = samples_per_channel * self.num_channels;
-        let pcm: Vec<i16> = self.pcm[..samples].to_vec();
+        let pcm = &self.pcm[..samples];
         self.buf.clear();
         self.buf.render_uninit(Some(samples_per_channel));
         self.buf.copy_from_slice_interleaved(&pcm);

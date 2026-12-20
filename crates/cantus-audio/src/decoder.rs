@@ -56,6 +56,28 @@ pub enum AnyDecoder {
     Symphonia(SymphoniaDecoder),
 }
 
+/// Splits interleaved PCM into stereo left/right buffers without per-sample
+/// channel branching in the common mono/stereo paths.
+fn split_channels(samples: &[f32], channels: usize, left: &mut Vec<f32>, right: &mut Vec<f32>) {
+    match channels {
+        1 => {
+            left.extend_from_slice(samples);
+            right.extend_from_slice(samples);
+        }
+        2 => {
+            let pairs = samples.as_chunks::<2>().0;
+            left.extend(pairs.iter().map(|pair| pair[0]));
+            right.extend(pairs.iter().map(|pair| pair[1]));
+        }
+        _ => {
+            for frame in samples.chunks_exact(channels) {
+                left.push(frame[0]);
+                right.push(frame[1]);
+            }
+        }
+    }
+}
+
 impl SymphoniaDecoder {
     /// Opens and probes a media stream for audio decoding.
     ///
@@ -256,21 +278,23 @@ impl SymphoniaDecoder {
         if self.resampler.is_none() {
             self.pending_left.reserve(frames);
             self.pending_right.reserve(frames);
-            for frame in samples.chunks_exact(channels) {
-                self.pending_left.push(frame[0]);
-                self.pending_right
-                    .push(if channels >= 2 { frame[1] } else { frame[0] });
-            }
+            split_channels(
+                samples,
+                channels,
+                &mut self.pending_left,
+                &mut self.pending_right,
+            );
             return;
         }
 
         self.resample_in_left.reserve(frames);
         self.resample_in_right.reserve(frames);
-        for frame in samples.chunks_exact(channels) {
-            self.resample_in_left.push(frame[0]);
-            self.resample_in_right
-                .push(if channels >= 2 { frame[1] } else { frame[0] });
-        }
+        split_channels(
+            samples,
+            channels,
+            &mut self.resample_in_left,
+            &mut self.resample_in_right,
+        );
 
         let max_out = self.resample_out[0].len();
         while self.resample_in_left.len() >= FRAME_SAMPLES {
