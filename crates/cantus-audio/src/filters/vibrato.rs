@@ -1,4 +1,4 @@
-use crate::filters::PcmFilter;
+use crate::filters::{PcmFilter, floor_index};
 use crate::format::SAMPLE_RATE;
 use cantus_protocol::Vibrato;
 use std::f32::consts::TAU;
@@ -36,19 +36,17 @@ impl PcmFilter for VibratoFilter {
         let (left, right) = channels.split_at_mut(1);
         let l_slice = &mut left[0][offset..end];
         let r_slice = &mut right[0][offset..end];
+        let buf_f32 = f32::from(u16::try_from(BUFFER_SIZE).unwrap_or(1024));
 
         for (l, r) in l_slice.iter_mut().zip(r_slice.iter_mut()) {
             self.buf[0][self.write_idx] = *l;
             self.buf[1][self.write_idx] = *r;
 
             let delay = (max_delay_samples * 0.5).mul_add(1.0 + self.phase.sin(), 1.0);
-            let buf_f32 = f32::from(u16::try_from(BUFFER_SIZE).unwrap_or(1024));
             let write_f32 = f32::from(u16::try_from(self.write_idx).unwrap_or(0));
             let read_pos = (write_f32 - delay).rem_euclid(buf_f32);
             let floored = read_pos.floor();
-            let i0 = (0..BUFFER_SIZE)
-                .rfind(|&k| f32::from(u16::try_from(k).unwrap_or(0)) <= floored)
-                .unwrap_or(0);
+            let i0 = floor_index(read_pos, BUFFER_SIZE);
             let i1 = (i0 + 1) % BUFFER_SIZE;
             let frac = read_pos - floored;
 

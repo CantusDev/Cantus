@@ -121,6 +121,7 @@ pub struct AudioPlayer {
     loss: AudioLossCounter,
     pacer_count: usize,
     clock_notify: Arc<Notify>,
+    pacer_notify: Arc<Notify>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -225,6 +226,7 @@ impl AudioPlayer {
             loss: AudioLossCounter::default(),
             pacer_count: 0,
             clock_notify: Arc::new(Notify::new()),
+            pacer_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -312,6 +314,7 @@ impl AudioPlayer {
             epoch: 1,
         });
         self.clock_notify.notify_one();
+        self.pacer_notify.notify_waiters();
         Ok(())
     }
 
@@ -326,6 +329,7 @@ impl AudioPlayer {
                 reason: AudioTrackEndReason::Stopped,
             });
             self.clock_notify.notify_one();
+            self.pacer_notify.notify_waiters();
         }
     }
 
@@ -340,6 +344,7 @@ impl AudioPlayer {
         }
         self.paused = paused;
         self.clock_notify.notify_one();
+        self.pacer_notify.notify_waiters();
     }
 
     pub fn pacer_attached(&mut self) {
@@ -360,6 +365,11 @@ impl AudioPlayer {
     #[must_use]
     pub fn clock_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.clock_notify)
+    }
+
+    #[must_use]
+    pub fn pacer_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.pacer_notify)
     }
 
     #[must_use]
@@ -935,8 +945,6 @@ fn decode_worker(
     }
 }
 
-const OFFLINE_CLOCK_POLL: Duration = Duration::from_millis(500);
-
 /// Keeps an active track advancing in real time while no RTP pacer is attached.
 ///
 /// The voice pacer normally pulls one frame every 20ms. When the voice connection
@@ -975,10 +983,7 @@ pub fn spawn_playback_clock(player: &SharedAudioPlayer) {
                     () = notify.notified() => {}
                 }
             } else {
-                tokio::select! {
-                    () = notify.notified() => {}
-                    () = tokio::time::sleep(OFFLINE_CLOCK_POLL) => {}
-                }
+                notify.notified().await;
             }
         }
     });

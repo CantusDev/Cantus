@@ -11,6 +11,32 @@ pub mod volume;
 
 use cantus_protocol::Filters;
 use std::collections::HashMap;
+
+/// Converts a finite non-negative sample position below `modulus` to its
+/// truncated index without a lossy float-to-integer cast.
+pub(crate) fn floor_index(value: f32, modulus: usize) -> usize {
+    if modulus == 0 || value <= 0.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    if bits >> 31 != 0 {
+        return 0;
+    }
+    let exponent = (bits >> 23) & 0xff;
+    if exponent < 127 {
+        return 0;
+    }
+    let mantissa = (bits & 0x007f_ffff) | 0x0080_0000;
+    let shift = 150_i32 - i32::try_from(exponent).unwrap_or(150);
+    let whole = if shift <= 0 {
+        u32::MAX
+    } else {
+        let shift = u32::try_from(shift).unwrap_or(23).min(23);
+        mantissa >> shift
+    };
+    usize::try_from(whole).unwrap_or(usize::MAX) % modulus
+}
+
 use std::sync::Arc;
 
 pub trait PcmFilter: Send + Sync {
@@ -130,5 +156,21 @@ impl FilterChain {
         for filter in &mut self.filters {
             filter.reset();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::floor_index;
+
+    #[test]
+    fn floor_index_truncates_positive_positions() {
+        assert_eq!(floor_index(0.0, 2048), 0);
+        assert_eq!(floor_index(0.9, 2048), 0);
+        assert_eq!(floor_index(1.0, 2048), 1);
+        assert_eq!(floor_index(1.999, 2048), 1);
+        assert_eq!(floor_index(959.9, 960), 959);
+        assert_eq!(floor_index(2039.5, 2048), 2039);
+        assert_eq!(floor_index(-0.5, 2048), 0);
     }
 }

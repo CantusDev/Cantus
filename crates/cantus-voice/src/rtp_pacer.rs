@@ -260,6 +260,7 @@ pub fn spawn_rtp_pacer(params: RtpPacerParams) -> PacerTask {
 
 async fn run_rtp_pacer(mut params: RtpPacerParams) {
     let mut state = PacerState::new();
+    let pacer_notify = params.player.lock().pacer_notify();
     let mut interval = tokio::time::interval(Duration::from_millis(FRAME_DURATION_MS));
     // Media pacing has to catch up, never skip: a tick that lands more than 20ms
     // late would drop the whole 20ms frame with `Skip`, so the receiver gets less
@@ -268,9 +269,36 @@ async fn run_rtp_pacer(mut params: RtpPacerParams) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
 
     loop {
+        // Register the wake-up before checking playback state so a track that
+        // starts between the check and the await cannot be missed.
+        let notified = pacer_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let active = state.speaking || state.silence_left > 0 || params.player.lock().is_playing();
+
+        if !active {
+            // Idle or paused: no frames to send and no silence tail left, so
+            // sleep until playback starts instead of ticking at 50 Hz per guild.
+            state.reset_window();
+            tokio::select! {
+                changed = params.shutdown_rx.changed() => {
+                    if changed.is_err() || *params.shutdown_rx.borrow() {
+                        if state.speaking {
+                            update_speaking(&params, &mut state, false);
+                        }
+                        break;
+                    }
+                }
+                () = notified.as_mut() => {
+                    interval.reset();
+                }
+            }
+            continue;
+        }
+
         tokio::select! {
-            _ = params.shutdown_rx.changed() => {
-                if *params.shutdown_rx.borrow() {
+            changed = params.shutdown_rx.changed() => {
+                if changed.is_err() || *params.shutdown_rx.borrow() {
                     if state.speaking {
                         update_speaking(&params, &mut state, false);
                     }
@@ -384,6 +412,83 @@ mod tests {
             plugin_info: serde_json::Map::default(),
             user_data: serde_json::Map::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn idle_pacer_wakes_when_playback_starts() {
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let player = Arc::new(Mutex::new(
+            AudioPlayer::new(
+                "session".into(),
+                "999".into(),
+                Arc::new(HashMap::new()),
+                events_tx,
+                5000,
+                10,
+            )
+            .unwrap(),
+        ));
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .connect(receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = spawn_rtp_pacer(RtpPacerParams {
+            ssrc: 4321,
+            socket: Arc::new(sender),
+            cipher: VoiceCipher::new(EncryptionMode::Aes256GcmRtpSize, &[9u8; 32]).unwrap(),
+            player: Arc::clone(&player),
+            dave: Arc::new(Mutex::new(DaveManager::new(1, 2))),
+            speaking_active: Arc::new(AtomicBool::new(false)),
+            ws_out: ws_tx,
+            shutdown_rx,
+        });
+
+        let mut idle_buf = [0u8; 512];
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                receiver.recv_from(&mut idle_buf)
+            )
+            .await
+            .is_err(),
+            "idle pacer should not send RTP packets"
+        );
+
+        let decoder = open_decoder(
+            Box::new(Cursor::new(make_silence_wav(100))),
+            Some("wav"),
+            None,
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        player
+            .lock()
+            .play_decoder(test_track(100), decoder, None, None)
+            .unwrap();
+
+        let ended = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match events_rx.recv().await {
+                    Some(PlayerEvent::TrackEnd {
+                        reason: AudioTrackEndReason::Finished,
+                        ..
+                    }) => break true,
+                    Some(_) => {}
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(ended, "pacer should wake up and drive playback");
+        let _ = shutdown_tx.send(true);
+        task.abort();
     }
 
     #[tokio::test]

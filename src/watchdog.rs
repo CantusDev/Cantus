@@ -47,6 +47,7 @@ struct ThreadSample {
     tid: u32,
     name: String,
     cpu_jiffies: u64,
+    sampled_at: Instant,
 }
 
 #[cfg(target_os = "linux")]
@@ -63,6 +64,7 @@ struct ProcessSample {
     pid: u32,
     name: String,
     cpu_jiffies: u64,
+    sampled_at: Instant,
 }
 
 #[cfg(target_os = "linux")]
@@ -116,13 +118,103 @@ fn start_linux() {
 }
 
 #[cfg(target_os = "linux")]
+fn elapsed_ms(started: Instant, finished: Instant) -> u64 {
+    u64::try_from(finished.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpu_percent(
+    previous: Option<&ThreadSample>,
+    current: Option<&ThreadSample>,
+    tick_hz: f64,
+) -> f64 {
+    let (Some(previous), Some(current)) = (previous, current) else {
+        return 0.0;
+    };
+    let elapsed = current
+        .sampled_at
+        .saturating_duration_since(previous.sampled_at)
+        .as_secs_f64()
+        .max(0.001);
+    percent(
+        current.cpu_jiffies.saturating_sub(previous.cpu_jiffies),
+        tick_hz,
+        elapsed,
+    )
+}
+
+#[cfg(target_os = "linux")]
+struct SampleMetrics<'a> {
+    process_percent: f64,
+    children_percent: f64,
+    unlisted_percent: f64,
+    hottest_percent: f64,
+    runtime_lag_ms: u64,
+    sample_ms: u64,
+    thread_count: usize,
+    usage: &'a [ThreadUsage],
+    child_usage: &'a [ProcessUsage],
+}
+
+#[cfg(target_os = "linux")]
+impl SampleMetrics<'_> {
+    fn log_summary(&self) {
+        let threads = format_thread_usage(self.usage);
+        let children = format_process_usage(self.child_usage);
+        info!(
+            process_cpu_percent = self.process_percent,
+            children_cpu_percent = self.children_percent,
+            unlisted_cpu_percent = self.unlisted_percent,
+            hottest_thread_percent = self.hottest_percent,
+            runtime_lag_ms = self.runtime_lag_ms,
+            sample_ms = self.sample_ms,
+            thread_count = self.thread_count,
+            threads = %threads,
+            children = %children,
+            "CPU usage sample"
+        );
+    }
+
+    fn log_spike(&self, spike_ms: u64, cpu_spike: bool) {
+        let threads = format_thread_usage(self.usage);
+        let children = format_process_usage(self.child_usage);
+        if cpu_spike {
+            warn!(
+                process_cpu_percent = self.process_percent,
+                children_cpu_percent = self.children_percent,
+                unlisted_cpu_percent = self.unlisted_percent,
+                hottest_thread_percent = self.hottest_percent,
+                spike_ms,
+                runtime_lag_ms = self.runtime_lag_ms,
+                sample_ms = self.sample_ms,
+                threads = %threads,
+                children = %children,
+                "CPU spike detected"
+            );
+        } else {
+            warn!(
+                process_cpu_percent = self.process_percent,
+                children_cpu_percent = self.children_percent,
+                unlisted_cpu_percent = self.unlisted_percent,
+                hottest_thread_percent = self.hottest_percent,
+                spike_ms,
+                runtime_lag_ms = self.runtime_lag_ms,
+                sample_ms = self.sample_ms,
+                threads = %threads,
+                children = %children,
+                "Runtime lag detected"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_linux() {
     let tick_hz = proc_tick_hz().max(1.0);
     let mut buf = String::new();
-    let mut previous_at = Instant::now();
     let mut previous = read_threads(&mut buf).unwrap_or_default();
     let mut previous_children = read_children(&mut buf);
-    let mut previous_process_jiffies = read_process_jiffies(&mut buf).unwrap_or(0);
+    let mut previous_process = read_process_sample(&mut buf);
     let mut warned_unreadable = false;
     let mut spike_started: Option<Instant> = None;
     let mut last_report: Option<Instant> = None;
@@ -130,8 +222,7 @@ fn run_linux() {
 
     loop {
         std::thread::sleep(SAMPLE_INTERVAL);
-        let now = Instant::now();
-        let elapsed = now.duration_since(previous_at).as_secs_f64().max(0.001);
+        let scan_started = Instant::now();
 
         let current = match read_threads(&mut buf) {
             Ok(threads) => threads,
@@ -142,79 +233,73 @@ fn run_linux() {
                 }
                 previous.clear();
                 previous_children = read_children(&mut buf);
-                previous_process_jiffies =
-                    read_process_jiffies(&mut buf).unwrap_or(previous_process_jiffies);
-                previous_at = now;
+                previous_process = read_process_sample(&mut buf).or(previous_process);
                 continue;
             }
         };
         warned_unreadable = false;
         let current_children = read_children(&mut buf);
-        let current_process_jiffies = read_process_jiffies(&mut buf)
-            .unwrap_or_else(|| current.iter().map(|sample| sample.cpu_jiffies).sum());
-        let process_percent = percent(
-            current_process_jiffies.saturating_sub(previous_process_jiffies),
-            tick_hz,
-            elapsed,
-        );
-        let usage = thread_usage(&previous, &current, tick_hz, elapsed);
-        let child_usage = process_usage(&previous_children, &current_children, tick_hz, elapsed);
+        let current_process = read_process_sample(&mut buf);
+        let sample_finished = Instant::now();
+        let sample_ms = elapsed_ms(scan_started, sample_finished);
+        let process_percent =
+            process_cpu_percent(previous_process.as_ref(), current_process.as_ref(), tick_hz);
+        let usage = thread_usage(&previous, &current, tick_hz);
+        let child_usage = process_usage(&previous_children, &current_children, tick_hz);
         let children_percent: f64 = child_usage.iter().map(|child| child.cpu_percent).sum();
+        let listed_percent: f64 = usage.iter().map(|thread| thread.cpu_percent).sum();
+        // Process jiffies include CPU from threads that already exited and the
+        // first interval of newly created threads, which the live thread scan
+        // cannot attribute. Keep the remainder visible instead of silently
+        // making the per-thread list disagree with the process total.
+        let unlisted_percent = (process_percent - listed_percent).max(0.0);
         let tree_percent = process_percent + children_percent;
         let hottest = usage.first().map_or(0.0, |thread| thread.cpu_percent);
         let lag_ms = heartbeat_lag_ms();
-        if last_summary.is_none_or(|reported| now.duration_since(reported) >= SUMMARY_INTERVAL) {
-            last_summary = Some(now);
-            let threads = format_thread_usage(&usage);
-            let children = format_process_usage(&child_usage);
-            info!(
-                process_cpu_percent = process_percent,
-                children_cpu_percent = children_percent,
-                hottest_thread_percent = hottest,
-                runtime_lag_ms = lag_ms,
-                thread_count = current.len(),
-                threads = %threads,
-                children = %children,
-                "CPU usage sample"
-            );
+        let sample_at = current_process
+            .as_ref()
+            .map_or(sample_finished, |sample| sample.sampled_at);
+        let metrics = SampleMetrics {
+            process_percent,
+            children_percent,
+            unlisted_percent,
+            hottest_percent: hottest,
+            runtime_lag_ms: lag_ms,
+            sample_ms,
+            thread_count: current.len(),
+            usage: &usage,
+            child_usage: &child_usage,
+        };
+        if last_summary
+            .is_none_or(|reported| sample_at.duration_since(reported) >= SUMMARY_INTERVAL)
+        {
+            last_summary = Some(sample_at);
+            metrics.log_summary();
         }
-        let spike = tree_percent >= PROCESS_SPIKE_PERCENT
-            || hottest >= THREAD_SPIKE_PERCENT
-            || lag_ms >= RUNTIME_LAG_WARN_MS;
-
-        if spike {
-            let started = *spike_started.get_or_insert(now);
-            let should_report =
-                last_report.is_none_or(|reported| now.duration_since(reported) >= REPORT_INTERVAL);
+        let cpu_spike = tree_percent >= PROCESS_SPIKE_PERCENT || hottest >= THREAD_SPIKE_PERCENT;
+        let lag_spike = lag_ms >= RUNTIME_LAG_WARN_MS;
+        if cpu_spike || lag_spike {
+            let started = *spike_started.get_or_insert(sample_at);
+            let should_report = last_report
+                .is_none_or(|reported| sample_at.duration_since(reported) >= REPORT_INTERVAL);
             if should_report {
-                last_report = Some(now);
-                let threads = format_thread_usage(&usage);
-                let children = format_process_usage(&child_usage);
-                warn!(
-                    process_cpu_percent = process_percent,
-                    children_cpu_percent = children_percent,
-                    hottest_thread_percent = hottest,
-                    spike_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    runtime_lag_ms = lag_ms,
-                    threads = %threads,
-                    children = %children,
-                    "CPU spike detected"
-                );
+                last_report = Some(sample_at);
+                let spike_ms = elapsed_ms(started, sample_at);
+                metrics.log_spike(spike_ms, cpu_spike);
             }
         } else {
             if let Some(started) = spike_started.take() {
-                info!(
-                    duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    "CPU spike ended"
-                );
+                let duration_ms = elapsed_ms(started, sample_at);
+                info!(duration_ms, "CPU spike ended");
             }
             last_report = None;
         }
 
         previous = current;
         previous_children = current_children;
-        previous_at = now;
-        previous_process_jiffies = current_process_jiffies;
+        if current_process.is_some() {
+            previous_process = current_process;
+        }
     }
 }
 
@@ -223,18 +308,23 @@ fn thread_usage(
     previous: &[ThreadSample],
     current: &[ThreadSample],
     tick_hz: f64,
-    elapsed: f64,
 ) -> Vec<ThreadUsage> {
     let mut usage = Vec::new();
     for sample in current {
-        let previous_jiffies = previous
-            .iter()
-            .find(|old| old.tid == sample.tid)
-            .map_or(sample.cpu_jiffies, |old| old.cpu_jiffies);
-        let delta = sample.cpu_jiffies.saturating_sub(previous_jiffies);
+        let Some(old) = previous.iter().find(|old| old.tid == sample.tid) else {
+            // A thread created during this interval is skipped so its entire
+            // lifetime CPU is not charged to one second.
+            continue;
+        };
+        let delta = sample.cpu_jiffies.saturating_sub(old.cpu_jiffies);
         if delta == 0 {
             continue;
         }
+        let elapsed = sample
+            .sampled_at
+            .saturating_duration_since(old.sampled_at)
+            .as_secs_f64()
+            .max(0.001);
         let cpu_percent = percent(delta, tick_hz, elapsed);
         if cpu_percent >= 0.1 {
             usage.push(ThreadUsage {
@@ -253,18 +343,21 @@ fn process_usage(
     previous: &[ProcessSample],
     current: &[ProcessSample],
     tick_hz: f64,
-    elapsed: f64,
 ) -> Vec<ProcessUsage> {
     let mut usage = Vec::new();
     for sample in current {
-        let previous_jiffies = previous
-            .iter()
-            .find(|old| old.pid == sample.pid)
-            .map_or(sample.cpu_jiffies, |old| old.cpu_jiffies);
-        let delta = sample.cpu_jiffies.saturating_sub(previous_jiffies);
+        let Some(old) = previous.iter().find(|old| old.pid == sample.pid) else {
+            continue;
+        };
+        let delta = sample.cpu_jiffies.saturating_sub(old.cpu_jiffies);
         if delta == 0 {
             continue;
         }
+        let elapsed = sample
+            .sampled_at
+            .saturating_duration_since(old.sampled_at)
+            .as_secs_f64()
+            .max(0.001);
         let cpu_percent = percent(delta, tick_hz, elapsed);
         if cpu_percent >= 0.1 {
             usage.push(ProcessUsage {
@@ -390,6 +483,7 @@ fn read_children(buf: &mut String) -> Vec<ProcessSample> {
                     pid,
                     name: sample.name,
                     cpu_jiffies: sample.cpu_jiffies,
+                    sampled_at: sample.sampled_at,
                 });
                 if children.len() >= MAX_TRACKED_PROCESSES {
                     return children;
@@ -402,9 +496,9 @@ fn read_children(buf: &mut String) -> Vec<ProcessSample> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_process_jiffies(buf: &mut String) -> Option<u64> {
+fn read_process_sample(buf: &mut String) -> Option<ThreadSample> {
     read_file("/proc/self/stat", buf).ok()?;
-    parse_thread_stat(buf, 0).map(|sample| sample.cpu_jiffies)
+    parse_thread_stat(buf, 0)
 }
 
 #[cfg(target_os = "linux")]
@@ -419,6 +513,7 @@ fn parse_thread_stat(stat: &str, tid: u32) -> Option<ThreadSample> {
         tid,
         name,
         cpu_jiffies: utime.saturating_add(stime),
+        sampled_at: Instant::now(),
     })
 }
 
