@@ -3,7 +3,8 @@ use crate::crypto::{
 };
 use crate::dave::{DaveManager, DaveOutgoing};
 use crate::gateway::{
-    GatewayPayload, HelloData, IdentifyData, ReadyData, SessionDescriptionData, VoiceEvent,
+    GatewayPayload, HelloData, IdentifyData, ReadyData, ResumeData, SessionDescriptionData,
+    VoiceEvent,
 };
 use crate::rtp_pacer::{PacerTask, RtpPacerParams, spawn_rtp_pacer};
 use bytes::Bytes;
@@ -26,9 +27,29 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 use tracing::{debug, error, info, trace, warn};
 
 const DAVE_SLOW_EVENT_MS: u64 = 500;
+const MAX_RECONNECT_ATTEMPTS: u32 = 3;
+const RECONNECT_DELAYS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
 
 const fn is_normal_close_code(code: u16) -> bool {
     matches!(code, 1000 | 4006 | 4014 | 4022)
+}
+
+const fn is_reconnectable_close_code(code: u16) -> bool {
+    matches!(
+        code,
+        1001 | 1006 | 4000 | 4001 | 4002 | 4003 | 4005 | 4009 | 4012 | 4015 | 4016 | 4020
+    )
+}
+
+fn reconnect_delay(attempt: u32) -> Duration {
+    let index = usize::try_from(attempt.saturating_sub(1))
+        .unwrap_or(0)
+        .min(RECONNECT_DELAYS.len() - 1);
+    RECONNECT_DELAYS[index]
 }
 
 fn is_transient_ws_error(error: &WsError) -> bool {
@@ -511,46 +532,45 @@ fn voice_ws_url(endpoint: &str) -> String {
     format!("wss://{base}?{}", query_parts.join("&"))
 }
 
-async fn connect_and_identify(
-    session_id: &str,
+async fn connect_voice_websocket(
+    guild_id: &str,
+    voice_state: &VoiceState,
+) -> Result<VoiceWsStream, WsError> {
+    let url = voice_ws_url(&voice_state.endpoint);
+    debug!(guild_id = %guild_id, url = %url, "connecting to Discord voice websocket");
+    let (ws_stream, _) = connect_async(&url).await?;
+    Ok(ws_stream)
+}
+
+fn identify_or_resume_payload(
     guild_id: &str,
     user_id: &str,
     voice_state: &VoiceState,
-    events_tx: &mpsc::UnboundedSender<VoiceEvent>,
-) -> Option<VoiceWsStream> {
-    let url = voice_ws_url(&voice_state.endpoint);
-    debug!(guild_id = %guild_id, url = %url, "connecting to Discord voice websocket");
-
-    let (mut ws_stream, _) = match connect_async(&url).await {
-        Ok(res) => res,
-        Err(e) => {
-            error!(guild_id = %guild_id, error = %e, "failed to connect voice websocket");
-            let _ = events_tx.send(VoiceEvent::WebSocketClosed {
-                session_id: session_id.to_string(),
-                guild_id: guild_id.to_string(),
-                code: 4000,
-                reason: e.to_string(),
-                by_remote: false,
-            });
-            return None;
-        }
-    };
-
-    let identify = json!({
-        "op": 0,
-        "d": IdentifyData {
-            server_id: guild_id,
-            user_id,
-            session_id: &voice_state.session_id,
-            token: &voice_state.token,
-            max_dave_protocol_version: DaveManager::max_protocol_version(),
-        }
-    });
-    ws_stream
-        .send(WsMessage::Text(identify.to_string().into()))
-        .await
-        .ok()
-        .map(|()| ws_stream)
+    resume: bool,
+    seq_ack: i64,
+) -> Value {
+    if resume {
+        json!({
+            "op": 7,
+            "d": ResumeData {
+                server_id: guild_id,
+                session_id: &voice_state.session_id,
+                token: &voice_state.token,
+                seq_ack,
+            }
+        })
+    } else {
+        json!({
+            "op": 0,
+            "d": IdentifyData {
+                server_id: guild_id,
+                user_id,
+                session_id: &voice_state.session_id,
+                token: &voice_state.token,
+                max_dave_protocol_version: DaveManager::max_protocol_version(),
+            }
+        })
+    }
 }
 
 struct VoiceSessionState {
@@ -562,6 +582,41 @@ struct VoiceSessionState {
     udp_socket: Option<Arc<UdpSocket>>,
     sender_handle: Option<PacerTask>,
     hb_timer: tokio::time::Interval,
+    resumable: bool,
+    reconnect_attempts: u32,
+}
+
+enum ConnectionEnd {
+    Shutdown,
+    ConnectFailed(String),
+    Closed {
+        code: u16,
+        reason: String,
+        by_remote: bool,
+    },
+}
+
+fn transport_closed(guild_id: &str, error: &WsError) -> ConnectionEnd {
+    if is_transient_ws_error(error) {
+        debug!(guild_id = %guild_id, code = 1006, error = %error, "voice websocket reset");
+    } else {
+        warn!(guild_id = %guild_id, code = 1006, error = %error, "voice websocket error");
+    }
+    ConnectionEnd::Closed {
+        code: 1006,
+        reason: error.to_string(),
+        by_remote: false,
+    }
+}
+
+fn send_speaking(ctx: &VoiceSessionCtx<'_>, ssrc: u32) {
+    if ctx.speaking_active.load(Ordering::Relaxed) && ssrc != 0 {
+        let msg = json!({
+            "op": 5,
+            "d": { "speaking": 1, "delay": 0, "ssrc": ssrc }
+        });
+        let _ = ctx.out_tx.send(WsMessage::Text(msg.to_string().into()));
+    }
 }
 
 async fn handle_text_payload(
@@ -569,9 +624,9 @@ async fn handle_text_payload(
     ping_ms: &AtomicI64,
     st: &mut VoiceSessionState,
     txt: &str,
-) -> bool {
+) -> Option<ConnectionEnd> {
     let Ok(payload) = serde_json::from_str::<GatewayPayload>(txt) else {
-        return true;
+        return None;
     };
     if let Some(s) = payload.seq {
         st.last_seq = s;
@@ -590,17 +645,26 @@ async fn handle_text_payload(
         2 => {
             let Ok(ready) = serde_json::from_value::<ReadyData>(payload.d.clone()) else {
                 warn!(guild_id = %ctx.guild_id, payload = %payload.d, "failed to parse voice OP 2 Ready");
-                return false;
+                return Some(ConnectionEnd::Closed {
+                    code: 4000,
+                    reason: "failed to parse voice OP 2 Ready".into(),
+                    by_remote: false,
+                });
             };
             match handle_ready_op(ctx.guild_id, ready, ctx.out_tx).await {
                 Ok((ssrc, mode, sock)) => {
                     st.ready_ssrc = ssrc;
                     st.negotiated_mode = Some(mode);
                     st.udp_socket = Some(sock);
+                    st.resumable = true;
                 }
                 Err(error) => {
                     warn!(guild_id = %ctx.guild_id, %error, "voice UDP setup failed");
-                    return false;
+                    return Some(ConnectionEnd::Closed {
+                        code: 4000,
+                        reason: error,
+                        by_remote: false,
+                    });
                 }
             }
         }
@@ -609,17 +673,24 @@ async fn handle_text_payload(
                 Ok(s) => s,
                 Err(e) => {
                     warn!(guild_id = %ctx.guild_id, error = %e, payload = %payload.d, "failed to parse OP 4 SessionDescription");
-                    return true;
+                    return None;
                 }
             };
-            return handle_session_description_op(
+            if !handle_session_description_op(
                 ctx,
                 &sd,
                 st.negotiated_mode,
                 st.udp_socket.as_ref(),
                 st.ready_ssrc,
                 &mut st.sender_handle,
-            );
+            ) {
+                return Some(ConnectionEnd::Closed {
+                    code: 4000,
+                    reason: "invalid voice session description".into(),
+                    by_remote: false,
+                });
+            }
+            st.reconnect_attempts = 0;
         }
         6 => {
             if let Some(sent) = st.last_heartbeat_sent.take() {
@@ -629,15 +700,18 @@ async fn handle_text_payload(
                 );
             }
         }
-        12 => {
-            if ctx.speaking_active.load(Ordering::Relaxed) && st.ready_ssrc != 0 {
-                let msg = json!({
-                    "op": 5,
-                    "d": { "speaking": 1, "delay": 0, "ssrc": st.ready_ssrc }
+        9 => {
+            st.reconnect_attempts = 0;
+            info!(guild_id = %ctx.guild_id, seq = st.last_seq, "voice websocket resumed");
+            if !ctx.connected.swap(true, Ordering::Relaxed) {
+                let _ = ctx.events_tx.send(VoiceEvent::Ready {
+                    session_id: ctx.session_id.to_string(),
+                    guild_id: ctx.guild_id.to_string(),
                 });
-                let _ = ctx.out_tx.send(WsMessage::Text(msg.to_string().into()));
             }
+            send_speaking(ctx, st.ready_ssrc);
         }
+        12 => send_speaking(ctx, st.ready_ssrc),
         11 | 13 | 21 | 22 | 24 => {
             ctx.dave_dispatch.dispatch(DaveEvent::Json {
                 op: payload.op,
@@ -648,24 +722,26 @@ async fn handle_text_payload(
             debug!(guild_id = %ctx.guild_id, op = payload.op, "received voice gateway op");
         }
     }
-    true
+    None
 }
 
 async fn handle_ws_msg(
     ctx: &VoiceSessionCtx<'_>,
-    events_tx: &mpsc::UnboundedSender<VoiceEvent>,
     ping_ms: &AtomicI64,
     st: &mut VoiceSessionState,
     msg: Result<WsMessage, tokio_tungstenite::tungstenite::Error>,
-) -> bool {
+) -> Option<ConnectionEnd> {
     match msg {
         Ok(WsMessage::Text(txt)) => handle_text_payload(ctx, ping_ms, st, &txt).await,
         Ok(WsMessage::Binary(bin)) => {
+            if bin.len() >= 2 {
+                st.last_seq = i64::from(u16::from_be_bytes([bin[0], bin[1]]));
+            }
             if bin.len() >= 3 {
                 trace!(guild_id = %ctx.guild_id, op = bin[2], len = bin.len(), "voice binary DAVE frame");
             }
             ctx.dave_dispatch.dispatch(DaveEvent::Binary(bin));
-            true
+            None
         }
         Ok(WsMessage::Close(frame)) => {
             let (code, reason) = frame.map_or((1000, String::new()), |f| {
@@ -676,42 +752,14 @@ async fn handle_ws_msg(
             } else {
                 warn!(guild_id = %ctx.guild_id, code, reason = %reason, "voice websocket closed by remote");
             }
-            let _ = events_tx.send(VoiceEvent::WebSocketClosed {
-                session_id: ctx.session_id.to_string(),
-                guild_id: ctx.guild_id.to_string(),
+            Some(ConnectionEnd::Closed {
                 code,
                 reason,
                 by_remote: true,
-            });
-            false
+            })
         }
-        Err(e) => {
-            if is_transient_ws_error(&e) {
-                debug!(guild_id = %ctx.guild_id, code = 1006, error = %e, "voice websocket reset");
-            } else {
-                warn!(guild_id = %ctx.guild_id, code = 1006, error = %e, "voice websocket error");
-            }
-            let _ = events_tx.send(VoiceEvent::WebSocketClosed {
-                session_id: ctx.session_id.to_string(),
-                guild_id: ctx.guild_id.to_string(),
-                code: 1006,
-                reason: e.to_string(),
-                by_remote: false,
-            });
-            false
-        }
-        _ => true,
-    }
-}
-
-async fn run_ws_writer(
-    mut ws_tx: futures_util::stream::SplitSink<VoiceWsStream, WsMessage>,
-    mut out_rx: mpsc::UnboundedReceiver<WsMessage>,
-) {
-    while let Some(msg) = out_rx.recv().await {
-        if ws_tx.send(msg).await.is_err() {
-            break;
-        }
+        Err(e) => Some(transport_closed(ctx.guild_id, &e)),
+        _ => None,
     }
 }
 
@@ -726,6 +774,14 @@ struct VoiceSessionConfig {
     active: Arc<AtomicBool>,
     ping_ms: Arc<AtomicI64>,
     shutdown_rx: watch::Receiver<bool>,
+}
+
+struct VoiceRuntime {
+    dave: Arc<Mutex<DaveManager>>,
+    dave_dispatch: DaveDispatcher,
+    speaking_active: Arc<AtomicBool>,
+    out_tx: mpsc::UnboundedSender<WsMessage>,
+    out_rx: mpsc::UnboundedReceiver<WsMessage>,
 }
 
 struct VoiceSessionGuard {
@@ -752,59 +808,54 @@ impl Drop for VoiceSessionGuard {
     }
 }
 
-async fn run_voice_session(config: VoiceSessionConfig) {
-    let _guard = VoiceSessionGuard::new(&config);
-    let mut shutdown_rx = config.shutdown_rx;
-    let Some(ws_stream) = connect_and_identify(
-        &config.session_id,
+async fn run_voice_connection(
+    config: &VoiceSessionConfig,
+    runtime: &mut VoiceRuntime,
+    st: &mut VoiceSessionState,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> ConnectionEnd {
+    let resume = st.resumable;
+    if !resume {
+        st.last_seq = -1;
+    }
+    st.heartbeat_interval_ms = None;
+    st.last_heartbeat_sent = None;
+    st.hb_timer = tokio::time::interval(Duration::from_secs(30));
+    st.hb_timer
+        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let mut ws_stream = match connect_voice_websocket(&config.guild_id, &config.voice_state).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            error!(guild_id = %config.guild_id, error = %error, "failed to connect voice websocket");
+            return ConnectionEnd::ConnectFailed(error.to_string());
+        }
+    };
+    let payload = identify_or_resume_payload(
         &config.guild_id,
         &config.user_id,
         &config.voice_state,
-        &config.events_tx,
-    )
-    .await
-    else {
-        return;
-    };
-    let (ws_tx, mut ws_rx) = ws_stream.split();
-
-    let uid_num = config.user_id.parse::<u64>().unwrap_or(0);
-    let cid_num = config
-        .voice_state
-        .channel_id
-        .as_deref()
-        .and_then(|c| c.parse::<u64>().ok())
-        .unwrap_or_else(|| config.guild_id.parse::<u64>().unwrap_or(0));
-    let guild_num = config.guild_id.parse::<u64>().unwrap_or(0);
-    let dave = Arc::new(Mutex::new(
-        DaveManager::new(uid_num, cid_num).with_guild_id(guild_num),
-    ));
-    let speaking_active = Arc::new(AtomicBool::new(false));
-
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<WsMessage>();
-    let writer_task = tokio::spawn(run_ws_writer(ws_tx, out_rx));
-    let dave_dispatch = DaveDispatcher::spawn(&dave, &out_tx, &config.guild_id);
-
-    let mut hb_timer = tokio::time::interval(Duration::from_secs(30));
-    hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    let mut st = VoiceSessionState {
-        heartbeat_interval_ms: None,
-        last_heartbeat_sent: None,
-        last_seq: -1,
-        negotiated_mode: None,
-        ready_ssrc: 0,
-        udp_socket: None,
-        sender_handle: None,
-        hb_timer,
-    };
+        resume,
+        st.last_seq,
+    );
+    if let Err(error) = ws_stream
+        .send(WsMessage::Text(payload.to_string().into()))
+        .await
+    {
+        return transport_closed(&config.guild_id, &error);
+    }
+    if resume {
+        info!(guild_id = %config.guild_id, seq_ack = st.last_seq, "resuming voice websocket");
+    }
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    while runtime.out_rx.try_recv().is_ok() {}
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    let _ = out_tx.send(WsMessage::Close(None));
-                    break;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    return ConnectionEnd::Shutdown;
                 }
             }
             _ = st.hb_timer.tick(), if st.heartbeat_interval_ms.is_some() => {
@@ -819,45 +870,180 @@ async fn run_voice_session(config: VoiceSessionConfig) {
                         "seq_ack": st.last_seq
                     }
                 });
-                if out_tx.send(WsMessage::Text(hb.to_string().into())).is_err() {
-                    break;
+                if let Err(error) = ws_tx.send(WsMessage::Text(hb.to_string().into())).await {
+                    return transport_closed(&config.guild_id, &error);
+                }
+            }
+            msg = runtime.out_rx.recv() => {
+                if let Some(msg) = msg
+                    && let Err(error) = ws_tx.send(msg).await
+                {
+                    return transport_closed(&config.guild_id, &error);
                 }
             }
             msg = ws_rx.next() => {
                 let Some(msg) = msg else {
-                    let _ = config.events_tx.send(VoiceEvent::WebSocketClosed {
-                        session_id: config.session_id.clone(),
-                        guild_id: config.guild_id.clone(),
+                    debug!(guild_id = %config.guild_id, "voice websocket stream ended");
+                    return ConnectionEnd::Closed {
                         code: 1006,
                         reason: "voice websocket closed".into(),
-                        by_remote: true,
-                    });
-                    break;
+                        by_remote: false,
+                    };
                 };
-
                 let ctx = VoiceSessionCtx {
                     session_id: &config.session_id,
                     guild_id: &config.guild_id,
                     player: &config.player,
-                    dave: &dave,
-                    dave_dispatch: &dave_dispatch,
+                    dave: &runtime.dave,
+                    dave_dispatch: &runtime.dave_dispatch,
                     connected: &config.connected,
-                    speaking_active: &speaking_active,
-                    out_tx: &out_tx,
+                    speaking_active: &runtime.speaking_active,
+                    out_tx: &runtime.out_tx,
                     events_tx: &config.events_tx,
-                    shutdown_rx: &shutdown_rx,
+                    shutdown_rx,
                 };
-                if !handle_ws_msg(&ctx, &config.events_tx, &config.ping_ms, &mut st, msg).await {
-                    break;
+                if let Some(end) = handle_ws_msg(&ctx, &config.ping_ms, st, msg).await {
+                    return end;
                 }
             }
         }
     }
+}
 
-    if let Some(h) = st.sender_handle {
+async fn wait_before_reconnect(
+    guild_id: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    attempt: u32,
+) -> bool {
+    let delay = reconnect_delay(attempt);
+    debug!(
+        guild_id = %guild_id,
+        attempt,
+        max_attempts = MAX_RECONNECT_ATTEMPTS,
+        delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+        "waiting to reconnect voice websocket"
+    );
+    tokio::select! {
+        () = tokio::time::sleep(delay) => true,
+        changed = shutdown_rx.changed() => {
+            changed.is_ok() && !*shutdown_rx.borrow()
+        }
+    }
+}
+
+fn should_reconnect_after_close(guild_id: &str, st: &mut VoiceSessionState, code: u16) -> bool {
+    if code == 4006 && st.resumable {
+        debug!(
+            guild_id = %guild_id,
+            "voice session is no longer resumable; reconnecting with identify"
+        );
+        st.resumable = false;
+        return true;
+    }
+    is_reconnectable_close_code(code)
+}
+
+fn emit_websocket_closed(config: &VoiceSessionConfig, code: u16, reason: String, by_remote: bool) {
+    let _ = config.events_tx.send(VoiceEvent::WebSocketClosed {
+        session_id: config.session_id.clone(),
+        guild_id: config.guild_id.clone(),
+        code,
+        reason,
+        by_remote,
+    });
+}
+
+async fn run_voice_session(config: VoiceSessionConfig) {
+    let _guard = VoiceSessionGuard::new(&config);
+    let mut shutdown_rx = config.shutdown_rx.clone();
+
+    let uid_num = config.user_id.parse::<u64>().unwrap_or(0);
+    let cid_num = config
+        .voice_state
+        .channel_id
+        .as_deref()
+        .and_then(|c| c.parse::<u64>().ok())
+        .unwrap_or_else(|| config.guild_id.parse::<u64>().unwrap_or(0));
+    let guild_num = config.guild_id.parse::<u64>().unwrap_or(0);
+    let dave = Arc::new(Mutex::new(
+        DaveManager::new(uid_num, cid_num).with_guild_id(guild_num),
+    ));
+
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<WsMessage>();
+    let dave_dispatch = DaveDispatcher::spawn(&dave, &out_tx, &config.guild_id);
+    let mut runtime = VoiceRuntime {
+        dave,
+        dave_dispatch,
+        speaking_active: Arc::new(AtomicBool::new(false)),
+        out_tx,
+        out_rx,
+    };
+
+    let mut hb_timer = tokio::time::interval(Duration::from_secs(30));
+    hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut st = VoiceSessionState {
+        heartbeat_interval_ms: None,
+        last_heartbeat_sent: None,
+        last_seq: -1,
+        negotiated_mode: None,
+        ready_ssrc: 0,
+        udp_socket: None,
+        sender_handle: None,
+        hb_timer,
+        resumable: false,
+        reconnect_attempts: 0,
+    };
+
+    loop {
+        if st.reconnect_attempts > 0
+            && !wait_before_reconnect(&config.guild_id, &mut shutdown_rx, st.reconnect_attempts)
+                .await
+        {
+            break;
+        }
+
+        match run_voice_connection(&config, &mut runtime, &mut st, &mut shutdown_rx).await {
+            ConnectionEnd::Shutdown => break,
+            ConnectionEnd::ConnectFailed(reason) => {
+                emit_websocket_closed(&config, 4000, reason, false);
+                break;
+            }
+            ConnectionEnd::Closed {
+                code,
+                reason,
+                by_remote,
+            } => {
+                config.connected.store(false, Ordering::Relaxed);
+                config.ping_ms.store(-1, Ordering::Relaxed);
+                let should_reconnect =
+                    should_reconnect_after_close(&config.guild_id, &mut st, code);
+                if should_reconnect && st.reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
+                    st.reconnect_attempts = st.reconnect_attempts.saturating_add(1);
+                    debug!(
+                        guild_id = %config.guild_id,
+                        code,
+                        attempt = st.reconnect_attempts,
+                        "reconnecting voice websocket after close"
+                    );
+                    continue;
+                }
+                if should_reconnect {
+                    warn!(
+                        guild_id = %config.guild_id,
+                        code,
+                        attempts = st.reconnect_attempts,
+                        "voice websocket reconnect attempts exhausted"
+                    );
+                }
+                emit_websocket_closed(&config, code, reason, by_remote);
+                break;
+            }
+        }
+    }
+
+    if let Some(h) = st.sender_handle.take() {
         h.abort();
     }
-    writer_task.abort();
 }
 
 fn send_dave_outgoing(out_tx: &mpsc::UnboundedSender<WsMessage>, items: Vec<DaveOutgoing>) {
@@ -872,9 +1058,13 @@ fn send_dave_outgoing(out_tx: &mpsc::UnboundedSender<WsMessage>, items: Vec<Dave
 
 #[cfg(test)]
 mod tests {
-    use super::{is_normal_close_code, is_transient_ws_error, udp_endpoints, voice_ws_url};
+    use super::{
+        is_normal_close_code, is_reconnectable_close_code, is_transient_ws_error, reconnect_delay,
+        udp_endpoints, voice_ws_url,
+    };
     use std::io::{Error, ErrorKind};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::time::Duration;
     use tokio_tungstenite::tungstenite::Error as WsError;
     use tokio_tungstenite::tungstenite::error::ProtocolError;
 
@@ -953,6 +1143,47 @@ mod tests {
         assert!(!is_transient_ws_error(&WsError::Protocol(
             ProtocolError::InvalidOpcode(1)
         )));
+    }
+
+    #[test]
+    fn classifies_reconnectable_close_codes() {
+        for code in [
+            1001, 1006, 4000, 4001, 4002, 4003, 4005, 4009, 4012, 4015, 4016, 4020,
+        ] {
+            assert!(is_reconnectable_close_code(code), "{code}");
+        }
+        for code in [1000, 4004, 4006, 4011, 4014, 4021, 4022] {
+            assert!(!is_reconnectable_close_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn reconnect_delay_backs_off_and_clamps() {
+        assert_eq!(reconnect_delay(1), Duration::from_millis(500));
+        assert_eq!(reconnect_delay(2), Duration::from_secs(1));
+        assert_eq!(reconnect_delay(3), Duration::from_secs(2));
+        assert_eq!(reconnect_delay(4), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn resume_payload_carries_last_sequence() {
+        let voice = cantus_protocol::VoiceState {
+            token: "token".into(),
+            endpoint: "voice.example.com".into(),
+            session_id: "session".into(),
+            channel_id: Some("42".into()),
+        };
+        let payload = super::identify_or_resume_payload("7", "9", &voice, true, 123);
+        assert_eq!(payload["op"], 7);
+        assert_eq!(payload["d"]["server_id"], "7");
+        assert_eq!(payload["d"]["session_id"], "session");
+        assert_eq!(payload["d"]["token"], "token");
+        assert_eq!(payload["d"]["seq_ack"], 123);
+
+        let identify = super::identify_or_resume_payload("7", "9", &voice, false, 123);
+        assert_eq!(identify["op"], 0);
+        assert_eq!(identify["d"]["user_id"], "9");
+        assert!(identify["d"].get("seq_ack").is_none());
     }
 
     #[test]

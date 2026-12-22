@@ -52,3 +52,11 @@ pub(crate) struct IdentifyData<'a> {
     pub token: &'a str,
     pub max_dave_protocol_version: u16,
 }
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ResumeData<'a> {
+    pub server_id: &'a str,
+    pub session_id: &'a str,
+    pub token: &'a str,
+    pub seq_ack: i64,
+}
