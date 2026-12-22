@@ -12,6 +12,7 @@ use cantus_protocol::VoiceState;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -20,13 +21,31 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 use tracing::{debug, error, info, trace, warn};
 
 const DAVE_SLOW_EVENT_MS: u64 = 500;
 
 const fn is_normal_close_code(code: u16) -> bool {
     matches!(code, 1000 | 4006 | 4014 | 4022)
+}
+
+fn is_transient_ws_error(error: &WsError) -> bool {
+    match error {
+        WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+        | WsError::ConnectionClosed
+        | WsError::AlreadyClosed => true,
+        WsError::Io(error) => matches!(
+            error.kind(),
+            ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::TimedOut
+        ),
+        _ => false,
+    }
 }
 
 pub struct VoiceConnection {
@@ -667,6 +686,11 @@ async fn handle_ws_msg(
             false
         }
         Err(e) => {
+            if is_transient_ws_error(&e) {
+                debug!(guild_id = %ctx.guild_id, code = 1006, error = %e, "voice websocket reset");
+            } else {
+                warn!(guild_id = %ctx.guild_id, code = 1006, error = %e, "voice websocket error");
+            }
             let _ = events_tx.send(VoiceEvent::WebSocketClosed {
                 session_id: ctx.session_id.to_string(),
                 guild_id: ctx.guild_id.to_string(),
@@ -848,8 +872,11 @@ fn send_dave_outgoing(out_tx: &mpsc::UnboundedSender<WsMessage>, items: Vec<Dave
 
 #[cfg(test)]
 mod tests {
-    use super::{is_normal_close_code, udp_endpoints, voice_ws_url};
+    use super::{is_normal_close_code, is_transient_ws_error, udp_endpoints, voice_ws_url};
+    use std::io::{Error, ErrorKind};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
 
     #[test]
     fn voice_ws_url_preserves_endpoint_path() {
@@ -912,6 +939,20 @@ mod tests {
         assert!(is_normal_close_code(4022));
         assert!(!is_normal_close_code(1006));
         assert!(!is_normal_close_code(4004));
+    }
+
+    #[test]
+    fn classifies_transient_websocket_errors() {
+        assert!(is_transient_ws_error(&WsError::Protocol(
+            ProtocolError::ResetWithoutClosingHandshake
+        )));
+        assert!(is_transient_ws_error(&WsError::Io(Error::new(
+            ErrorKind::ConnectionReset,
+            "reset"
+        ))));
+        assert!(!is_transient_ws_error(&WsError::Protocol(
+            ProtocolError::InvalidOpcode(1)
+        )));
     }
 
     #[test]
