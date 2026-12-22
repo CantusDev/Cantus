@@ -38,11 +38,8 @@ const fn is_normal_close_code(code: u16) -> bool {
     matches!(code, 1000 | 4006 | 4014 | 4022)
 }
 
-const fn is_reconnectable_close_code(code: u16) -> bool {
-    matches!(
-        code,
-        1001 | 1006 | 4000 | 4001 | 4002 | 4003 | 4005 | 4009 | 4012 | 4015 | 4016 | 4020
-    )
+const fn is_resumable_close_code(code: u16) -> bool {
+    matches!(code, 1006 | 4015)
 }
 
 fn reconnect_delay(attempt: u32) -> Duration {
@@ -931,16 +928,8 @@ async fn wait_before_reconnect(
     }
 }
 
-fn should_reconnect_after_close(guild_id: &str, st: &mut VoiceSessionState, code: u16) -> bool {
-    if code == 4006 && st.resumable {
-        debug!(
-            guild_id = %guild_id,
-            "voice session is no longer resumable; reconnecting with identify"
-        );
-        st.resumable = false;
-        return true;
-    }
-    is_reconnectable_close_code(code)
+const fn should_reconnect_after_close(st: &VoiceSessionState, code: u16) -> bool {
+    st.resumable && is_resumable_close_code(code)
 }
 
 fn emit_websocket_closed(config: &VoiceSessionConfig, code: u16, reason: String, by_remote: bool) {
@@ -1015,8 +1004,7 @@ async fn run_voice_session(config: VoiceSessionConfig) {
             } => {
                 config.connected.store(false, Ordering::Relaxed);
                 config.ping_ms.store(-1, Ordering::Relaxed);
-                let should_reconnect =
-                    should_reconnect_after_close(&config.guild_id, &mut st, code);
+                let should_reconnect = should_reconnect_after_close(&st, code);
                 if should_reconnect && st.reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
                     st.reconnect_attempts = st.reconnect_attempts.saturating_add(1);
                     debug!(
@@ -1059,7 +1047,7 @@ fn send_dave_outgoing(out_tx: &mpsc::UnboundedSender<WsMessage>, items: Vec<Dave
 #[cfg(test)]
 mod tests {
     use super::{
-        is_normal_close_code, is_reconnectable_close_code, is_transient_ws_error, reconnect_delay,
+        is_normal_close_code, is_resumable_close_code, is_transient_ws_error, reconnect_delay,
         udp_endpoints, voice_ws_url,
     };
     use std::io::{Error, ErrorKind};
@@ -1146,14 +1134,15 @@ mod tests {
     }
 
     #[test]
-    fn classifies_reconnectable_close_codes() {
-        for code in [
-            1001, 1006, 4000, 4001, 4002, 4003, 4005, 4009, 4012, 4015, 4016, 4020,
-        ] {
-            assert!(is_reconnectable_close_code(code), "{code}");
+    fn classifies_resumable_close_codes() {
+        for code in [1006, 4015] {
+            assert!(is_resumable_close_code(code), "{code}");
         }
-        for code in [1000, 4004, 4006, 4011, 4014, 4021, 4022] {
-            assert!(!is_reconnectable_close_code(code), "{code}");
+        for code in [
+            1000, 1001, 4000, 4001, 4002, 4003, 4004, 4005, 4006, 4009, 4012, 4016, 4020, 4021,
+            4022,
+        ] {
+            assert!(!is_resumable_close_code(code), "{code}");
         }
     }
 
