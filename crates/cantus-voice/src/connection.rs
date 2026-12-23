@@ -324,7 +324,7 @@ fn handle_session_description_op(
         return false;
     };
     let dave_ver = sd.dave_protocol_version.unwrap_or(0);
-    if !ctx.connected.swap(true, Ordering::Relaxed) {
+    if !*ctx.shutdown_rx.borrow() && !ctx.connected.swap(true, Ordering::Relaxed) {
         let _ = ctx.events_tx.send(VoiceEvent::Ready {
             session_id: ctx.session_id.to_string(),
             guild_id: ctx.guild_id.to_string(),
@@ -700,7 +700,7 @@ async fn handle_text_payload(
         9 => {
             st.reconnect_attempts = 0;
             info!(guild_id = %ctx.guild_id, seq = st.last_seq, "voice websocket resumed");
-            if !ctx.connected.swap(true, Ordering::Relaxed) {
+            if !*ctx.shutdown_rx.borrow() && !ctx.connected.swap(true, Ordering::Relaxed) {
                 let _ = ctx.events_tx.send(VoiceEvent::Ready {
                     session_id: ctx.session_id.to_string(),
                     guild_id: ctx.guild_id.to_string(),
@@ -805,27 +805,40 @@ impl Drop for VoiceSessionGuard {
     }
 }
 
-async fn run_voice_connection(
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        if shutdown_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn connect_voice_stream(
     config: &VoiceSessionConfig,
-    runtime: &mut VoiceRuntime,
     st: &mut VoiceSessionState,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> ConnectionEnd {
+) -> Result<VoiceWsStream, ConnectionEnd> {
     let resume = st.resumable;
     if !resume {
         st.last_seq = -1;
     }
-    st.heartbeat_interval_ms = None;
-    st.last_heartbeat_sent = None;
-    st.hb_timer = tokio::time::interval(Duration::from_secs(30));
-    st.hb_timer
-        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    let mut ws_stream = match connect_voice_websocket(&config.guild_id, &config.voice_state).await {
+    if *shutdown_rx.borrow() {
+        return Err(ConnectionEnd::Shutdown);
+    }
+    let mut ws_stream = match tokio::select! {
+        result = connect_voice_websocket(&config.guild_id, &config.voice_state) => result,
+        () = wait_for_shutdown(&mut *shutdown_rx) => return Err(ConnectionEnd::Shutdown),
+    } {
         Ok(stream) => stream,
         Err(error) => {
+            if *shutdown_rx.borrow() {
+                return Err(ConnectionEnd::Shutdown);
+            }
             error!(guild_id = %config.guild_id, error = %error, "failed to connect voice websocket");
-            return ConnectionEnd::ConnectFailed(error.to_string());
+            return Err(ConnectionEnd::ConnectFailed(error.to_string()));
         }
     };
     let payload = identify_or_resume_payload(
@@ -835,25 +848,43 @@ async fn run_voice_connection(
         resume,
         st.last_seq,
     );
-    if let Err(error) = ws_stream
-        .send(WsMessage::Text(payload.to_string().into()))
-        .await
-    {
-        return transport_closed(&config.guild_id, &error);
+    let sent = tokio::select! {
+        result = ws_stream.send(WsMessage::Text(payload.to_string().into())) => result,
+        () = wait_for_shutdown(&mut *shutdown_rx) => return Err(ConnectionEnd::Shutdown),
+    };
+    if let Err(error) = sent {
+        return Err(transport_closed(&config.guild_id, &error));
     }
     if resume {
         info!(guild_id = %config.guild_id, seq_ack = st.last_seq, "resuming voice websocket");
     }
+    Ok(ws_stream)
+}
+
+async fn run_voice_connection(
+    config: &VoiceSessionConfig,
+    runtime: &mut VoiceRuntime,
+    st: &mut VoiceSessionState,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> ConnectionEnd {
+    st.heartbeat_interval_ms = None;
+    st.last_heartbeat_sent = None;
+    st.hb_timer = tokio::time::interval(Duration::from_secs(30));
+    st.hb_timer
+        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let ws_stream = match connect_voice_stream(config, st, shutdown_rx).await {
+        Ok(stream) => stream,
+        Err(end) => return end,
+    };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     while runtime.out_rx.try_recv().is_ok() {}
 
     loop {
         tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    return ConnectionEnd::Shutdown;
-                }
+            () = wait_for_shutdown(&mut *shutdown_rx) => {
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                return ConnectionEnd::Shutdown;
             }
             _ = st.hb_timer.tick(), if st.heartbeat_interval_ms.is_some() => {
                 let nonce = SystemTime::now()
@@ -921,10 +952,8 @@ async fn wait_before_reconnect(
         "waiting to reconnect voice websocket"
     );
     tokio::select! {
-        () = tokio::time::sleep(delay) => true,
-        changed = shutdown_rx.changed() => {
-            changed.is_ok() && !*shutdown_rx.borrow()
-        }
+        () = tokio::time::sleep(delay) => !*shutdown_rx.borrow(),
+        () = wait_for_shutdown(&mut *shutdown_rx) => false,
     }
 }
 
@@ -994,6 +1023,9 @@ async fn run_voice_session(config: VoiceSessionConfig) {
         match run_voice_connection(&config, &mut runtime, &mut st, &mut shutdown_rx).await {
             ConnectionEnd::Shutdown => break,
             ConnectionEnd::ConnectFailed(reason) => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 emit_websocket_closed(&config, 4000, reason, false);
                 break;
             }
@@ -1004,6 +1036,9 @@ async fn run_voice_session(config: VoiceSessionConfig) {
             } => {
                 config.connected.store(false, Ordering::Relaxed);
                 config.ping_ms.store(-1, Ordering::Relaxed);
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 let should_reconnect = should_reconnect_after_close(&st, code);
                 if should_reconnect && st.reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
                     st.reconnect_attempts = st.reconnect_attempts.saturating_add(1);
@@ -1178,5 +1213,67 @@ mod tests {
     #[test]
     fn udp_endpoints_rejects_hostname() {
         assert!(udp_endpoints("voice.example.com", 50000).is_err());
+    }
+
+    #[tokio::test]
+    async fn superseded_connection_does_not_emit_closed_event() {
+        use super::VoiceConnection;
+        use cantus_audio::{AudioPlayer, SharedAudioPlayer};
+        use cantus_protocol::VoiceState;
+        use parking_lot::Mutex;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::{mpsc, oneshot};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            drop(socket);
+        });
+
+        let (player_events_tx, _player_events_rx) = mpsc::unbounded_channel();
+        let player: SharedAudioPlayer = Arc::new(Mutex::new(
+            AudioPlayer::new(
+                "session".into(),
+                "guild".into(),
+                Arc::new(HashMap::new()),
+                player_events_tx,
+                0,
+                0,
+            )
+            .unwrap(),
+        ));
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let connection = VoiceConnection::connect(
+            "session".into(),
+            "guild".into(),
+            "1".into(),
+            VoiceState {
+                token: "token".into(),
+                endpoint: addr.to_string(),
+                session_id: "voice-session".into(),
+                channel_id: Some("42".into()),
+            },
+            player,
+            events_tx,
+        );
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("voice websocket connect did not start")
+            .unwrap();
+
+        connection.disconnect();
+        let event = tokio::time::timeout(Duration::from_millis(300), events_rx.recv()).await;
+        let _ = release_tx.send(());
+        assert!(
+            matches!(event, Ok(None)),
+            "connection task did not stop cleanly: {event:?}"
+        );
     }
 }
