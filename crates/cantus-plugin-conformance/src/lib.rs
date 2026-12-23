@@ -19,11 +19,14 @@ const ERROR_CODES: &[&str] = &[
     "unsupported",
     "not_found",
     "cancelled",
+    "forbidden",
+    "unavailable",
     "internal",
     "source_error",
 ];
 const MAX_CAPTURE: usize = 200;
 const CONCURRENT_CALLS: usize = 4;
+const MAX_STREAMS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -172,10 +175,19 @@ impl Pending {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct StreamCapture {
+    chunks: usize,
+    bytes: usize,
+    ended: bool,
+    error: Option<String>,
+}
+
 struct Session {
     child: tokio::sync::Mutex<Child>,
     stdin: tokio::sync::Mutex<ChildStdin>,
     pending: Mutex<Pending>,
+    streams: Mutex<HashMap<String, StreamCapture>>,
     noise: Mutex<VecDeque<String>>,
     stderr: Mutex<VecDeque<String>>,
     violations: Mutex<Vec<String>>,
@@ -203,6 +215,7 @@ impl Session {
             child: tokio::sync::Mutex::new(child),
             stdin: tokio::sync::Mutex::new(stdin),
             pending: Mutex::new(Pending::default()),
+            streams: Mutex::new(HashMap::new()),
             noise: Mutex::new(VecDeque::new()),
             stderr: Mutex::new(VecDeque::with_capacity(MAX_CAPTURE)),
             violations: Mutex::new(Vec::new()),
@@ -269,40 +282,142 @@ impl Session {
         }
     }
 
-    fn handle_line(&self, line: &str) {
+    fn begin_stream(&self, stream_id: &str) {
+        self.streams
+            .lock()
+            .insert(stream_id.to_string(), StreamCapture::default());
+    }
+
+    fn stream_snapshot(&self, stream_id: &str) -> StreamCapture {
+        self.streams
+            .lock()
+            .get(stream_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn update_stream(&self, stream_id: &str, update: impl FnOnce(&mut StreamCapture)) {
+        let mut streams = self.streams.lock();
+        if streams.len() >= MAX_STREAMS && !streams.contains_key(stream_id) {
+            return;
+        }
+        update(streams.entry(stream_id.to_string()).or_default());
+    }
+
+    fn handle_stream_notification(&self, method: &str, value: &Value) {
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let Some(stream_id) = params.get("stream_id").and_then(Value::as_str) else {
+            self.violations
+                .lock()
+                .push(format!("{method} without stream_id"));
+            return;
+        };
+        match method {
+            "http_stream_chunk" => {
+                let data = params
+                    .get("data")
+                    .cloned()
+                    .map(serde_json::from_value::<Vec<u8>>);
+                let Some(Ok(data)) = data else {
+                    self.violations
+                        .lock()
+                        .push(format!("invalid http_stream_chunk data for {stream_id}"));
+                    return;
+                };
+                self.update_stream(stream_id, |capture| {
+                    capture.chunks = capture.chunks.saturating_add(1);
+                    capture.bytes = capture.bytes.saturating_add(data.len());
+                });
+            }
+            "http_stream_end" => self.update_stream(stream_id, |capture| capture.ended = true),
+            "http_stream_error" => {
+                let message = params.get("message").and_then(Value::as_str).unwrap_or("");
+                if message.is_empty() {
+                    self.violations
+                        .lock()
+                        .push(format!("http_stream_error without message for {stream_id}"));
+                    return;
+                }
+                let message = message.to_string();
+                self.update_stream(stream_id, |capture| capture.error = Some(message));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_notification(session: &Arc<Self>, method: &str, value: &Value) {
+        match method {
+            "log" => {
+                session.logs.fetch_add(1, Ordering::Relaxed);
+            }
+            "host_call" | "call_service" => {
+                let Some(id) = value.get("id").cloned() else {
+                    session
+                        .violations
+                        .lock()
+                        .push(format!("{method} notification without id"));
+                    return;
+                };
+                let (code, message) = if method == "host_call" {
+                    (
+                        "unsupported",
+                        "conformance harness does not implement host functions",
+                    )
+                } else {
+                    (
+                        "service_unknown",
+                        "conformance harness does not provide services",
+                    )
+                };
+                let session = Arc::clone(session);
+                tokio::spawn(async move {
+                    let reply = json!({
+                        "id": id,
+                        "error": { "code": code, "message": message }
+                    });
+                    let _ = session.write_line(&format!("{reply}\n")).await;
+                });
+            }
+            "http_stream_chunk" | "http_stream_end" | "http_stream_error" => {
+                session.handle_stream_notification(method, value);
+            }
+            _ => session
+                .violations
+                .lock()
+                .push(format!("unexpected notification: {method}")),
+        }
+    }
+
+    fn handle_line(session: &Arc<Self>, line: &str) {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
-            push_bounded(&self.noise, line.to_string());
+            push_bounded(&session.noise, line.to_string());
             return;
         };
         if let Some(method) = value.get("method").and_then(Value::as_str) {
-            if method == "log" {
-                self.logs.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.violations
-                    .lock()
-                    .push(format!("unexpected notification: {method}"));
-            }
+            Self::handle_notification(session, method, &value);
             return;
         }
         if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-            *self.last_error.lock() = Some(error.clone());
+            *session.last_error.lock() = Some(error.clone());
         }
         let id = value.get("id").and_then(Value::as_u64);
         if id.is_none() {
-            self.violations
+            session
+                .violations
                 .lock()
                 .push(format!("response without id: {line}"));
         }
         let cancelled = {
-            let mut pending = self.pending.lock();
+            let mut pending = session.pending.lock();
             id.is_some_and(|id| pending.take_cancelled(id))
         };
         if cancelled {
             return;
         }
-        let sender = id.and_then(|id| self.pending.lock().take(id));
+        let sender = id.and_then(|id| session.pending.lock().take(id));
         let Some(sender) = sender else {
-            self.violations
+            session
+                .violations
                 .lock()
                 .push(format!("response with unknown id: {line}"));
             return;
@@ -350,7 +465,7 @@ async fn read_stdout(stdout: ChildStdout, session: Arc<Session>) {
                 if buf.is_empty() {
                     continue;
                 }
-                session.handle_line(&String::from_utf8_lossy(&buf));
+                Session::handle_line(&session, &String::from_utf8_lossy(&buf));
             }
         }
     }
@@ -409,6 +524,7 @@ struct Runner {
     report: Report,
     timeout: Duration,
     ping_ok: bool,
+    streaming_route: Option<String>,
 }
 
 impl Runner {
@@ -428,6 +544,7 @@ impl Runner {
         self.check_optional("on_event", json!({ "payload": "{\"op\":\"conformance\"}" }))
             .await;
         self.check_optional("handle_http", http_params()).await;
+        self.check_http_stream().await;
         self.check_concurrency().await;
         self.check_cancel().await;
         self.check_process().await;
@@ -522,7 +639,67 @@ impl Runner {
         }
         self.check_capabilities(object);
         self.check_limits(object);
+        self.check_routes(object);
         self.push("handshake", CheckStatus::Pass, format!("{name} {version}"));
+    }
+
+    fn check_routes(&mut self, object: &serde_json::Map<String, Value>) {
+        let Some(routes) = object.get("routes") else {
+            self.push("handshake.routes", CheckStatus::Pass, "no routes declared");
+            return;
+        };
+        let Some(routes) = routes.as_array() else {
+            self.push("handshake.routes", CheckStatus::Fail, "expected an array");
+            return;
+        };
+        let mut errors = Vec::new();
+        let mut streaming_count = 0_usize;
+        for (index, route) in routes.iter().enumerate() {
+            let Some(route) = route.as_object() else {
+                errors.push(format!("route[{index}] is not an object"));
+                continue;
+            };
+            let path = route.get("path").and_then(Value::as_str);
+            match path {
+                Some(path) if path.starts_with('/') => {}
+                Some(_) => errors.push(format!("route[{index}].path must start with `/`")),
+                None => errors.push(format!("route[{index}].path must be a string")),
+            }
+            if let Some(methods) = route.get("methods") {
+                let valid = methods
+                    .as_array()
+                    .is_some_and(|methods| methods.iter().all(Value::is_string));
+                if !valid {
+                    errors.push(format!(
+                        "route[{index}].methods must be an array of strings"
+                    ));
+                }
+            }
+            if let Some(streaming) = route.get("streaming") {
+                match streaming.as_bool() {
+                    Some(true) => {
+                        streaming_count += 1;
+                        if self.streaming_route.is_none()
+                            && let Some(path) = path
+                        {
+                            self.streaming_route = Some(streaming_probe_path(path));
+                        }
+                    }
+                    Some(false) => {}
+                    None => errors.push(format!("route[{index}].streaming must be a boolean")),
+                }
+            }
+        }
+        if errors.is_empty() {
+            let detail = if routes.is_empty() {
+                "no routes declared".to_string()
+            } else {
+                format!("{} route(s), {streaming_count} streaming", routes.len())
+            };
+            self.push("handshake.routes", CheckStatus::Pass, detail);
+        } else {
+            self.push("handshake.routes", CheckStatus::Fail, errors.join("; "));
+        }
     }
 
     fn check_capabilities(&mut self, object: &serde_json::Map<String, Value>) {
@@ -729,6 +906,118 @@ impl Runner {
         }
     }
 
+    async fn check_http_stream(&mut self) {
+        let declared = self.streaming_route.clone();
+        let path = declared
+            .clone()
+            .unwrap_or_else(|| "/conformance".to_string());
+        let stream_id = "conformance-stream";
+        self.session.begin_stream(stream_id);
+        let params = json!({
+            "method": "GET",
+            "path": path,
+            "query": "",
+            "headers": {},
+            "body": [],
+            "params": {},
+            "stream_id": stream_id,
+        });
+        match self
+            .session
+            .call("handle_http_stream", params, self.timeout)
+            .await
+        {
+            Ok(head) => self.validate_stream_head(&head, stream_id).await,
+            Err(CallError::Response(error)) => {
+                if declared.is_some() && error.contains("unknown_method") {
+                    self.push(
+                        "handle_http_stream",
+                        CheckStatus::Fail,
+                        format!("declared streaming route but handler is missing: {error}"),
+                    );
+                } else {
+                    self.push(
+                        "handle_http_stream",
+                        CheckStatus::Warn,
+                        format!("not supported: {error}"),
+                    );
+                }
+            }
+            Err(CallError::Timeout) => {
+                self.push("handle_http_stream", CheckStatus::Fail, "timed out");
+            }
+            Err(CallError::Closed(error)) => {
+                self.push("handle_http_stream", CheckStatus::Fail, error);
+            }
+        }
+    }
+
+    async fn validate_stream_head(&mut self, head: &Value, stream_id: &str) {
+        let Some(head) = head.as_object() else {
+            self.push(
+                "handle_http_stream",
+                CheckStatus::Fail,
+                "stream head is not a JSON object",
+            );
+            return;
+        };
+        let status_valid = head
+            .get("status")
+            .and_then(Value::as_u64)
+            .is_some_and(|status| (100..=599).contains(&status));
+        let headers_valid = match head.get("headers") {
+            None | Some(Value::Null) => true,
+            Some(Value::Object(headers)) => headers.values().all(Value::is_string),
+            Some(_) => false,
+        };
+        if !status_valid || !headers_valid {
+            self.push(
+                "handle_http_stream",
+                CheckStatus::Fail,
+                "expected numeric status and string headers in stream head",
+            );
+            return;
+        }
+
+        let deadline = tokio::time::Instant::now() + self.timeout.min(Duration::from_secs(2));
+        loop {
+            let capture = self.session.stream_snapshot(stream_id);
+            if let Some(error) = capture.error {
+                self.push(
+                    "handle_http_stream",
+                    CheckStatus::Pass,
+                    format!("stream head accepted, error reported: {error}"),
+                );
+                return;
+            }
+            if capture.ended {
+                self.push(
+                    "handle_http_stream",
+                    CheckStatus::Pass,
+                    format!(
+                        "stream head accepted, {} chunk(s), {} bytes",
+                        capture.chunks, capture.bytes
+                    ),
+                );
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let cancel = json!({
+            "method": "http_cancel",
+            "params": { "stream_id": stream_id },
+        });
+        let _ = self.session.write_line(&format!("{cancel}\n")).await;
+        self.push(
+            "handle_http_stream",
+            CheckStatus::Warn,
+            "stream head accepted, but no end or error before timeout",
+        );
+    }
+
     async fn check_concurrency(&mut self) {
         if !self.ping_ok {
             self.push(
@@ -922,6 +1211,20 @@ fn http_params() -> Value {
     })
 }
 
+fn streaming_probe_path(pattern: &str) -> String {
+    pattern
+        .split('/')
+        .map(|segment| {
+            if segment.starts_with('{') && segment.ends_with('}') {
+                "conformance"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Runs the plugin conformance suite against a command.
 ///
 /// # Errors
@@ -945,6 +1248,7 @@ pub async fn run(command: &[String], timeout: Duration) -> Report {
         report: Report::default(),
         timeout,
         ping_ok: false,
+        streaming_route: None,
     };
     runner.run().await
 }

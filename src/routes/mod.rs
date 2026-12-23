@@ -1,4 +1,5 @@
 mod players;
+pub(crate) use players::{destroy_player_state, update_player_state, update_session_state};
 mod tracks;
 mod ws;
 
@@ -11,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post};
 use axum::{Json, Router, middleware};
 use cantus_plugin_api::proto::HttpRequest as PluginHttpRequest;
-use cantus_plugin_host::{PluginRouteResolution, PluginRuntimeStatus};
+use cantus_plugin_host::{PluginHttpStream, PluginRouteResolution, PluginRuntimeStatus};
 use cantus_protocol::{ErrorResponse, Git, Info, PluginInfo, RoutePlannerFreeAddress, Version};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -152,11 +153,25 @@ async fn auth_middleware(
     Ok(next.run(req).await)
 }
 
-pub(super) struct ApiError(Box<Response>);
+pub(crate) struct ApiError {
+    status: StatusCode,
+    message: String,
+    response: Box<Response>,
+}
+
+impl ApiError {
+    pub(crate) const fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        *self.0
+        *self.response
     }
 }
 
@@ -178,7 +193,11 @@ pub(super) fn json_error(status: StatusCode, message: &str, path: &str) -> ApiEr
         message: message.to_string(),
         path: path.to_string(),
     };
-    ApiError(Box::new((status, Json(body)).into_response()))
+    ApiError {
+        status,
+        message: message.to_string(),
+        response: Box::new((status, Json(body)).into_response()),
+    }
 }
 
 fn error_trace(location: &std::panic::Location<'_>) -> String {
@@ -359,6 +378,7 @@ async fn plugin_http_proxy(
         plugin_path,
         HashMap::new(),
         &error_path,
+        false,
     )
     .await
 }
@@ -367,9 +387,13 @@ async fn plugin_root_http(State(state): State<Arc<AppState>>, req: Request) -> R
     let method = req.method().as_str().to_ascii_uppercase();
     let path = req.uri().path().to_string();
     match state.plugin_host.resolve_http_route(&method, &path) {
-        PluginRouteResolution::Match { plugin, params } => {
+        PluginRouteResolution::Match {
+            plugin,
+            params,
+            streaming,
+        } => {
             let error_path = path.clone();
-            forward_to_plugin(&state, &plugin, req, path, params, &error_path).await
+            forward_to_plugin(&state, &plugin, req, path, params, &error_path, streaming).await
         }
         PluginRouteResolution::MethodNotAllowed { allow } => {
             let mut response =
@@ -395,6 +419,7 @@ async fn forward_to_plugin(
     path: String,
     params: HashMap<String, String>,
     error_path: &str,
+    streaming: bool,
 ) -> Response {
     let method = req.method().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
@@ -415,7 +440,24 @@ async fn forward_to_plugin(
         headers,
         body: body.to_vec(),
         params,
+        stream_id: String::new(),
     };
+
+    if streaming {
+        return match state
+            .plugin_host
+            .handle_http_stream(plugin, plugin_req)
+            .await
+        {
+            Some(Ok(stream)) => plugin_http_stream_response(stream),
+            Some(Err(error)) => {
+                json_error(StatusCode::BAD_GATEWAY, &error.to_string(), error_path).into_response()
+            }
+            None => {
+                json_error(StatusCode::NOT_FOUND, "Plugin not found.", error_path).into_response()
+            }
+        };
+    }
 
     match state.plugin_host.handle_http(plugin, plugin_req).await {
         Some(Ok(resp)) => plugin_http_response(resp),
@@ -426,14 +468,15 @@ async fn forward_to_plugin(
     }
 }
 
-fn plugin_http_response(resp: cantus_plugin_api::proto::HttpResponse) -> Response {
-    let status = u16::try_from(resp.status)
+fn plugin_status_code(code: u32) -> StatusCode {
+    u16::try_from(code)
         .ok()
         .and_then(|code| StatusCode::from_u16(code).ok())
-        .unwrap_or(StatusCode::OK);
-    let mut response = Response::new(Body::from(resp.body));
-    *response.status_mut() = status;
-    for (name, value) in resp.headers {
+        .unwrap_or(StatusCode::OK)
+}
+
+fn apply_plugin_headers(response: &mut Response, headers: HashMap<String, String>) {
+    for (name, value) in headers {
         let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(&value),
@@ -442,6 +485,33 @@ fn plugin_http_response(resp: cantus_plugin_api::proto::HttpResponse) -> Respons
         };
         response.headers_mut().append(name, value);
     }
+}
+
+fn plugin_http_response(resp: cantus_plugin_api::proto::HttpResponse) -> Response {
+    let status = plugin_status_code(resp.status);
+    let mut response = Response::new(Body::from(resp.body));
+    *response.status_mut() = status;
+    apply_plugin_headers(&mut response, resp.headers);
+    response
+}
+
+fn plugin_http_stream_response(stream: PluginHttpStream) -> Response {
+    let PluginHttpStream {
+        status,
+        headers,
+        chunks,
+        cancel,
+    } = stream;
+    let body_stream =
+        futures_util::stream::unfold((chunks, cancel), |(mut chunks, cancel)| async move {
+            chunks.recv().await.map(|item| {
+                let chunk = item.map(Bytes::from).map_err(std::io::Error::other);
+                (chunk, (chunks, cancel))
+            })
+        });
+    let mut response = Response::new(Body::from_stream(body_stream));
+    *response.status_mut() = plugin_status_code(status);
+    apply_plugin_headers(&mut response, headers);
     response
 }
 

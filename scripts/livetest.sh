@@ -115,6 +115,8 @@ ROOT_BODY="$(curl -fsS -H "Authorization: $PASSWORD" "$BASE/v4/conformance-root/
 [[ "$ROOT_BODY" == "ok" ]] || fail "plugin root route returned '$ROOT_BODY'"
 ROOT_METHOD="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: $PASSWORD" "$BASE/v4/conformance-root/demo")"
 [[ "$ROOT_METHOD" == "405" ]] || fail "plugin root route wrong method returned $ROOT_METHOD"
+STREAM_BODY="$(curl -fsS -H "Authorization: $PASSWORD" "$BASE/v4/conformance-stream/demo")"
+[[ "$STREAM_BODY" == "ok" ]] || fail "plugin streaming root route returned '$STREAM_BODY'"
 
 METRICS="$(curl -fsS "$BASE/metrics")"
 grep -q 'cantus_plugin_up{plugin="conformance-reference"} 1' <<<"$METRICS" || fail "plugin metric missing: $METRICS"
@@ -138,4 +140,4 @@ grep -q "0 failed" "$TMP/conformance.out" || {
 kill -0 "$PID" 2>/dev/null || fail "server exited during the livetest"
 
 echo "LIVETEST PASS"
-echo "  status, logs, proxy, root routes, metrics, main log, raw log, and plugin conformance"
+echo "  status, logs, proxy, root routes, streaming, metrics, main log, raw log, and plugin conformance"

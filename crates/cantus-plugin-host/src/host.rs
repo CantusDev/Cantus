@@ -1,7 +1,8 @@
 use crate::dsp_loader::CdylibDspFactory;
 use crate::host_bridge::HostBridge;
 use crate::ipc_client::{
-    Broker, IpcPluginHandle, IpcSourceManager, PluginHostError, PluginRuntimeStatus, ServicePolicy,
+    Broker, IpcPluginHandle, IpcSourceManager, PluginHostError, PluginHttpStream,
+    PluginRuntimeStatus, ServicePolicy,
 };
 use crate::plugin_routes::{allows_method, match_path};
 use crate::wasm_client::{WasmPluginHandle, WasmSourceManager};
@@ -35,6 +36,7 @@ pub enum PluginRouteResolution {
     Match {
         plugin: String,
         params: HashMap<String, String>,
+        streaming: bool,
     },
     MethodNotAllowed {
         allow: Vec<String>,
@@ -83,6 +85,7 @@ impl PluginHost {
                     return PluginRouteResolution::Match {
                         plugin: plugin.clone(),
                         params,
+                        streaming: route.streaming,
                     };
                 }
                 path_matched = true;
@@ -235,6 +238,8 @@ async fn spawn_ipc_plugin(
     plugin_configs: &HashMap<String, serde_json::Value>,
 ) {
     let initial_config = lookup_plugin_config(plugin_configs, &manifest.name);
+    host.host_bridge
+        .configure_plugin(&manifest.name, initial_config);
     match IpcPluginHandle::spawn_with_broker_and_host(
         &manifest.name,
         command,
@@ -283,6 +288,10 @@ async fn spawn_ipc_plugin(
                 host.broker
                     .register_service(plugin_name.clone(), Arc::downgrade(&handle), policy);
             }
+            host.host_bridge.configure_plugin(
+                &plugin_name,
+                lookup_plugin_config(plugin_configs, &plugin_name).or(initial_config),
+            );
             let plugin_version = if handle.handshake.version.is_empty() {
                 manifest.version.clone()
             } else {
@@ -416,6 +425,22 @@ impl PluginHost {
         }
         None
     }
+
+    pub async fn handle_http_stream(
+        &self,
+        plugin_name: &str,
+        req: HttpRequest,
+    ) -> Option<Result<PluginHttpStream, PluginHostError>> {
+        if let Some(plugin) = self.ipc_plugins.get(plugin_name) {
+            return Some(plugin.handle_http_stream(req).await);
+        }
+        if self.wasm_plugins.contains_key(plugin_name) {
+            return Some(Err(PluginHostError::Plugin(
+                "wasm plugins do not support streaming HTTP routes".into(),
+            )));
+        }
+        None
+    }
 }
 
 fn normalize_plugin_key(s: &str) -> String {
@@ -493,10 +518,13 @@ async fn load_manifest_plugin(
         }
         PluginRuntime::Wasm { module } => {
             let wasm_path = path.join(module);
+            let plugin_config = lookup_plugin_config(plugin_configs, &manifest.name);
+            host.host_bridge
+                .configure_plugin(&manifest.name, plugin_config);
             match WasmPluginHandle::load(
                 &manifest.name,
                 &wasm_path,
-                lookup_plugin_config(plugin_configs, &manifest.name),
+                plugin_config,
                 Arc::clone(&host.host_bridge),
             )
             .await

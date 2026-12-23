@@ -1,6 +1,9 @@
+use async_trait::async_trait;
 use cantus_protocol::{DecodedTrackData, LoadResult, SearchType};
 use cantus_sources::SourceManagerRegistry;
+use parking_lot::RwLock;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
 
@@ -14,7 +17,7 @@ pub struct HostCallError {
 }
 
 impl HostCallError {
-    fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -22,9 +25,79 @@ impl HostCallError {
     }
 }
 
+/// Node-side host functions beyond source lookups. Implemented by the binary so
+/// this crate stays independent of `AppState`.
+#[async_trait]
+pub trait CoreHostApi: Send + Sync {
+    async fn call(&self, function: &str, params: Value) -> Result<Value, HostCallError>;
+}
+
+#[derive(Debug, Clone)]
+struct HostFunctionPolicy {
+    allow: Vec<String>,
+    deny: Vec<String>,
+}
+
+impl Default for HostFunctionPolicy {
+    fn default() -> Self {
+        Self {
+            allow: vec!["*".to_string()],
+            deny: Vec::new(),
+        }
+    }
+}
+
+impl HostFunctionPolicy {
+    fn from_config(config: Option<&Value>) -> Self {
+        let host = config.and_then(|value| value.get("host"));
+        let read = |key: &str| {
+            host.and_then(|value| value.get(key)).map(|value| {
+                value.as_array().map_or_default(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+            })
+        };
+        Self {
+            allow: read("allowHostFunctions").unwrap_or_else(|| vec!["*".to_string()]),
+            deny: read("denyHostFunctions").unwrap_or_default(),
+        }
+    }
+
+    fn allows(&self, function: &str) -> bool {
+        if self
+            .deny
+            .iter()
+            .any(|pattern| matches_function(pattern, function))
+        {
+            return false;
+        }
+        self.allow
+            .iter()
+            .any(|pattern| matches_function(pattern, function))
+    }
+}
+
+fn matches_function(pattern: &str, function: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    pattern.strip_suffix('*').map_or_else(
+        || pattern == function,
+        |prefix| function.starts_with(prefix),
+    )
+}
+
 #[derive(Default)]
 pub struct HostBridge {
     sources: OnceLock<Arc<SourceManagerRegistry>>,
+    core: OnceLock<Arc<dyn CoreHostApi>>,
+    policies: RwLock<HashMap<String, HostFunctionPolicy>>,
 }
 
 impl HostBridge {
@@ -32,13 +105,63 @@ impl HostBridge {
         let _ = self.sources.set(sources);
     }
 
+    pub fn set_core_api(&self, core: Arc<dyn CoreHostApi>) {
+        let _ = self.core.set(core);
+    }
+
+    pub fn configure_plugin(&self, plugin: &str, config: Option<&Value>) {
+        self.policies
+            .write()
+            .insert(plugin.to_string(), HostFunctionPolicy::from_config(config));
+    }
+
+    fn allowed(&self, caller: &str, function: &str) -> bool {
+        let policies = self.policies.read();
+        policies
+            .get(caller)
+            .is_none_or(|policy| policy.allows(function))
+    }
+
     /// Dispatches a host function call from a plugin. `caller` names the calling plugin so source
     /// lookups skip that plugin's own providers and cannot recurse.
     ///
     /// # Errors
-    /// Returns [`HostCallError`] when the function is unknown, the host is not initialized, or the
-    /// arguments or upstream source call fail.
+    /// Returns [`HostCallError`] when the function is forbidden, unknown, the host is not
+    /// initialized, or the arguments or upstream source call fail.
     pub async fn call(
+        &self,
+        caller: &str,
+        function: &str,
+        params: Value,
+    ) -> Result<Value, HostCallError> {
+        if !self.allowed(caller, function) {
+            return Err(HostCallError::new(
+                "forbidden",
+                format!("host function `{function}` is not allowed for plugin `{caller}`"),
+            ));
+        }
+        match function {
+            "sources.load_item"
+            | "sources.load_search"
+            | "sources.load_lyrics"
+            | "sources.open_stream" => self.call_sources(caller, function, params).await,
+            other if other.starts_with("sessions.") || other.starts_with("players.") => {
+                let Some(core) = self.core.get() else {
+                    return Err(HostCallError::new(
+                        "unsupported",
+                        "core host functions are not initialized",
+                    ));
+                };
+                core.call(other, params).await
+            }
+            other => Err(HostCallError::new(
+                "unknown_method",
+                format!("unknown host function `{other}`"),
+            )),
+        }
+    }
+
+    async fn call_sources(
         &self,
         caller: &str,
         function: &str,
@@ -237,5 +360,64 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, "unknown_method");
+    }
+
+    struct FakeCore;
+
+    #[async_trait]
+    impl CoreHostApi for FakeCore {
+        async fn call(&self, function: &str, params: Value) -> Result<Value, HostCallError> {
+            Ok(json!({ "function": function, "params": params }))
+        }
+    }
+
+    #[tokio::test]
+    async fn core_functions_dispatch_and_policies_gate_plugins() {
+        let bridge = HostBridge::default();
+        bridge.set_core_api(Arc::new(FakeCore));
+
+        let result = bridge
+            .call("test-plugin", "players.get", json!({ "guildId": "1" }))
+            .await
+            .unwrap();
+        assert_eq!(result["function"], "players.get");
+        assert_eq!(result["params"]["guildId"], "1");
+
+        bridge.configure_plugin(
+            "restricted",
+            Some(&json!({
+                "host": {
+                    "allowHostFunctions": ["players.*"],
+                    "denyHostFunctions": ["players.destroy"],
+                }
+            })),
+        );
+        let allowed = bridge
+            .call("restricted", "players.get", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(allowed["function"], "players.get");
+
+        let denied = bridge
+            .call("restricted", "players.destroy", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code, "forbidden");
+
+        let source_denied = bridge
+            .call("restricted", "sources.load_item", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(source_denied.code, "forbidden");
+
+        bridge.configure_plugin(
+            "locked",
+            Some(&json!({ "host": { "allowHostFunctions": [] } })),
+        );
+        let locked = bridge
+            .call("locked", "players.get", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(locked.code, "forbidden");
     }
 }

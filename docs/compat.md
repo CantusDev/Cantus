@@ -151,12 +151,13 @@ the `/v4/loadsearch` or `/v4/lyrics` routes respectively. Both default to
 Cantus plugins speak a single protocol version, `1`, over newline-delimited
 JSON on stdin/stdout. Handshake declares typed `capabilities`
 (`routeplanner`, `http_proxy`, `mirrors`), `roles` (`service`), `limits`
-(`max_inflight`, `max_response_bytes`), and optional root HTTP `routes`; errors
-are `{"code","message"}` objects;
-every response carries the request `id`; timed-out calls are cancelled and late
-replies are dropped. A plugin that declares a different version is rejected at
-handshake with the declared and expected versions in the main log. The manifest
-schema is also versioned (`manifest_version = 1`); `kind = "ipc_stdio"` is gone.
+(`max_inflight`, `max_response_bytes`), and optional root HTTP `routes`
+(including an optional `streaming` flag); errors are `{"code","message"}`
+objects; every response carries the request `id`; timed-out calls are
+cancelled and late replies are dropped. A plugin that declares a different
+version is rejected at handshake with the declared and expected versions in the
+main log. The manifest schema is also versioned (`manifest_version = 1`);
+`kind = "ipc_stdio"` is gone.
 
 Plugins with the `service` role are registered with the host broker. Any other
 plugin calls one with a `call_service` notification carrying its own `p:*` id;
@@ -169,10 +170,15 @@ and `maxRequestBytes` (default 8 MiB) under `[plugins.<name>.host]`. The same
 table controls stream egress: `allowStreamHosts` (default `["*"]`) and
 `denyStreamHosts` (deny wins) are checked before the node fetches an
 `open_stream` URL, and non-HTTP(S) URLs are rejected. Plugins can call host
-functions (`sources.load_item`, `sources.load_search`, `sources.load_lyrics`,
-`sources.open_stream`) through a `host_call` notification, and can mount
-authenticated root endpoints declared in handshake `routes` without editing
-core.
+functions through a `host_call` notification: `sources.load_item`,
+`sources.load_search`, `sources.load_lyrics`, `sources.open_stream`,
+`sessions.list`, `sessions.get`, `sessions.update`, `players.list`,
+`players.get`, `players.update`, and `players.destroy`. Host access is gated by
+`allowHostFunctions` / `denyHostFunctions` (default `["*"]`, deny wins).
+Plugins can mount authenticated root endpoints declared in handshake `routes`
+without editing core; buffered routes use `handle_http` and routes with
+`"streaming": true` use `handle_http_stream` with `http_stream_chunk`,
+`http_stream_end`, `http_stream_error`, and `http_cancel`.
 
 ## Not implemented or out of scope
 

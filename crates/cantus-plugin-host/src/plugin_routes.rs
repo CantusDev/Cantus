@@ -36,6 +36,7 @@ fn normalize_route(route: &HttpRoute) -> Result<HttpRoute, String> {
     Ok(HttpRoute {
         path: route.path.clone(),
         methods,
+        streaming: route.streaming,
     })
 }
 
@@ -178,18 +179,22 @@ mod tests {
             HttpRoute {
                 path: "/v4/loadstream".into(),
                 methods: vec!["get".into(), "GET".into(), "post".into()],
+                streaming: true,
             },
             HttpRoute {
                 path: "no-slash".into(),
                 methods: Vec::new(),
+                streaming: false,
             },
             HttpRoute {
                 path: "/v4/{*rest}/bad".into(),
                 methods: Vec::new(),
+                streaming: true,
             },
         ];
         normalize_routes("test", &mut routes);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].methods, vec!["GET", "POST"]);
+        assert!(routes[0].streaming);
     }
 }

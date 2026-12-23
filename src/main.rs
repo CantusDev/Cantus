@@ -566,6 +566,12 @@ async fn async_main() {
         cpu_sample: Mutex::new(state::initial_cpu_sample()),
         metrics: state::MetricsCounters::default(),
     });
+    state
+        .plugin_host
+        .host_bridge
+        .set_core_api(Arc::new(cantus::plugin_host_api::AppHostApi::new(
+            Arc::downgrade(&state),
+        )));
 
     spawn_background_tasks(
         Arc::clone(&state),

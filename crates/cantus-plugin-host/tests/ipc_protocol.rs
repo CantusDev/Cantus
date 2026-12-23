@@ -1,3 +1,4 @@
+use cantus_plugin_api::proto::HttpRequest;
 use cantus_plugin_host::{Broker, HostBridge, IpcPluginHandle, IpcSourceManager, ServicePolicy};
 use cantus_protocol::{DecodedTrackData, LoadResult};
 use cantus_sources::{
@@ -510,4 +511,135 @@ async fn mirror_resolution_stops_when_a_source_loops_back_to_itself() {
         ),
         Ok(_) => panic!("mirror loop unexpectedly resolved a stream"),
     }
+}
+
+const STREAM_PLUGIN: &str = r#"
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+cancelled = []
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params", {})
+    if method == "handshake":
+        send({"id": rid, "result": {
+            "name": "mock-stream", "version": "1.0.0", "source_names": [],
+            "protocol": 1, "limits": {"max_inflight": 4},
+            "routes": [{"path": "/v4/stream", "methods": ["GET"], "streaming": True}],
+        }})
+    elif method == "ping":
+        send({"id": rid, "result": "pong"})
+    elif method == "handle_http_stream":
+        sid = params.get("stream_id")
+        path = params.get("path", "")
+        send({"id": rid, "result": {"status": 200, "headers": {"content-type": "application/octet-stream"}}})
+        if path == "/v4/stream/error":
+            send({"method": "http_stream_chunk", "params": {"stream_id": sid, "data": [1]}})
+            send({"method": "http_stream_error", "params": {"stream_id": sid, "message": "boom"}})
+        elif path == "/v4/stream/cancel":
+            send({"method": "http_stream_chunk", "params": {"stream_id": sid, "data": [1]}})
+        else:
+            send({"method": "http_stream_chunk", "params": {"stream_id": sid, "data": [1, 2, 3]}})
+            send({"method": "http_stream_chunk", "params": {"stream_id": sid, "data": [4, 5]}})
+            send({"method": "http_stream_end", "params": {"stream_id": sid}})
+    elif method == "http_cancel":
+        cancelled.append(params.get("stream_id"))
+    elif method == "cancel_state":
+        send({"id": rid, "result": {"cancelled": cancelled}})
+    else:
+        send({"id": rid, "error": {"code": "unknown_method", "message": "unknown method"}})
+"#;
+
+async fn spawn_stream_plugin() -> Arc<IpcPluginHandle> {
+    let script = write_script("mock_stream.py", STREAM_PLUGIN);
+    IpcPluginHandle::spawn(
+        "mock-stream",
+        &["python3".to_string(), script.to_string_lossy().to_string()],
+        script.parent().unwrap(),
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn streaming_http_route_forwards_chunks() {
+    if !python_available() {
+        return;
+    }
+    let handle = spawn_stream_plugin().await;
+    assert!(handle.handshake.routes[0].streaming);
+
+    let mut stream = handle
+        .handle_http_stream(HttpRequest {
+            method: "GET".into(),
+            path: "/v4/stream".into(),
+            ..HttpRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(stream.status, 200);
+    assert_eq!(
+        stream.headers.get("content-type").map(String::as_str),
+        Some("application/octet-stream")
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.chunks.recv().await {
+        body.extend(chunk.unwrap());
+    }
+    assert_eq!(body, vec![1, 2, 3, 4, 5]);
+    drop(stream);
+}
+
+#[tokio::test]
+async fn streaming_http_route_reports_chunk_and_error() {
+    if !python_available() {
+        return;
+    }
+    let handle = spawn_stream_plugin().await;
+    let mut stream = handle
+        .handle_http_stream(HttpRequest {
+            method: "GET".into(),
+            path: "/v4/stream/error".into(),
+            ..HttpRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(stream.chunks.recv().await.unwrap().unwrap(), vec![1]);
+    assert_eq!(stream.chunks.recv().await.unwrap().unwrap_err(), "boom");
+    assert!(stream.chunks.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn streaming_http_route_sends_cancel_when_dropped() {
+    if !python_available() {
+        return;
+    }
+    let handle = spawn_stream_plugin().await;
+    let mut stream = handle
+        .handle_http_stream(HttpRequest {
+            method: "GET".into(),
+            path: "/v4/stream/cancel".into(),
+            ..HttpRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(stream.chunks.recv().await.unwrap().unwrap(), vec![1]);
+    drop(stream);
+    let state = handle.call_method("cancel_state", json!({})).await.unwrap();
+    let cancelled = state["cancelled"].as_array().unwrap();
+    assert_eq!(cancelled.len(), 1);
+    assert!(
+        cancelled[0]
+            .as_str()
+            .is_some_and(|id| id.starts_with("stream-"))
+    );
 }

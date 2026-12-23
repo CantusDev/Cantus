@@ -44,6 +44,8 @@ for line in sys.stdin:
             "routes": [
                 {"path": "/v4/plugin-root/{name}", "methods": ["GET"]},
                 {"path": "/v4/plugin-root-any/{*rest}"},
+                {"path": "/v4/plugin-stream", "methods": ["GET"], "streaming": True},
+                {"path": "/v4/plugin-host-call", "methods": ["GET"]},
                 {"path": "/v4/info", "methods": ["GET"]}
             ],
             "limits": {"max_inflight": 4}
@@ -52,13 +54,19 @@ for line in sys.stdin:
         reply(rid, "pong")
     elif method == "handle_http":
         params = req.get("params", {})
-        payload = {
-            "method": params.get("method"),
-            "path": params.get("path"),
-            "query": params.get("query"),
-            "params": params.get("params"),
-        }
-        body = list(json.dumps(payload).encode())
+        if params.get("path") == "/v4/plugin-host-call":
+            send({"id": "h:1", "method": "host_call", "params": {
+                "function": "sessions.list", "params": {}}})
+            host_reply = json.loads(sys.stdin.readline())
+            body = list(json.dumps(host_reply).encode())
+        else:
+            payload = {
+                "method": params.get("method"),
+                "path": params.get("path"),
+                "query": params.get("query"),
+                "params": params.get("params"),
+            }
+            body = list(json.dumps(payload).encode())
         reply(rid, {
             "status": 200,
             "headers": {
@@ -67,6 +75,16 @@ for line in sys.stdin:
             },
             "body": body,
         })
+    elif method == "handle_http_stream":
+        params = req.get("params", {})
+        sid = params.get("stream_id")
+        reply(rid, {"status": 200, "headers": {
+            "content-type": "text/plain", "x-stream": "root-plugin"}})
+        send({"method": "http_stream_chunk", "params": {
+            "stream_id": sid, "data": list(b"hello ")}})
+        send({"method": "http_stream_chunk", "params": {
+            "stream_id": sid, "data": list(b"stream")}})
+        send({"method": "http_stream_end", "params": {"stream_id": sid}})
     else:
         reply(rid, error={"code": "unknown_method", "message": method})
 "#;
@@ -122,6 +140,12 @@ command = ["python3", "main.py"]
         cpu_sample: Mutex::new(state::initial_cpu_sample()),
         metrics: state::MetricsCounters::default(),
     });
+    state
+        .plugin_host
+        .host_bridge
+        .set_core_api(Arc::new(cantus::plugin_host_api::AppHostApi::new(
+            Arc::downgrade(&state),
+        )));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -218,4 +242,35 @@ async fn plugin_can_export_authenticated_root_routes() {
         .await
         .unwrap();
     assert_eq!(missing.status(), 404);
+
+    streaming_and_host_call_routes(&client, &base).await;
+}
+
+async fn streaming_and_host_call_routes(client: &reqwest::Client, base: &str) {
+    let streamed = client
+        .get(format!("{base}/v4/plugin-stream"))
+        .header("Authorization", "youshallnotpass")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streamed.status(), 200);
+    assert_eq!(
+        streamed
+            .headers()
+            .get("x-stream")
+            .and_then(|value| value.to_str().ok()),
+        Some("root-plugin")
+    );
+    assert_eq!(streamed.text().await.unwrap(), "hello stream");
+
+    let host_call: serde_json::Value = client
+        .get(format!("{base}/v4/plugin-host-call"))
+        .header("Authorization", "youshallnotpass")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(host_call["result"], serde_json::json!([]));
 }

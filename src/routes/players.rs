@@ -20,11 +20,20 @@ pub(super) async fn update_session(
     Path(session_id): Path<String>,
     Json(update): Json<SessionUpdate>,
 ) -> Result<Json<Session>, ApiError> {
-    let Some(sess) = state.sessions.read().get(&session_id).cloned() else {
+    update_session_state(&state, &session_id, &update).map(Json)
+}
+
+pub fn update_session_state(
+    state: &AppState,
+    session_id: &str,
+    update: &SessionUpdate,
+) -> Result<Session, ApiError> {
+    let path = format!("/v4/sessions/{session_id}");
+    let Some(sess) = state.sessions.read().get(session_id).cloned() else {
         return Err(json_error(
             StatusCode::NOT_FOUND,
             "Session not found.",
-            &format!("/v4/sessions/{session_id}"),
+            &path,
         ));
     };
     let mut guard = sess.lock();
@@ -36,7 +45,7 @@ pub(super) async fn update_session(
             return Err(json_error(
                 StatusCode::BAD_REQUEST,
                 "Timeout must be greater than 0.",
-                &format!("/v4/sessions/{session_id}"),
+                &path,
             ));
         }
         guard.timeout_secs = t.cast_unsigned();
@@ -46,7 +55,7 @@ pub(super) async fn update_session(
         timeout: guard.timeout_secs,
     };
     drop(guard);
-    Ok(Json(resp))
+    Ok(resp)
 }
 
 pub(super) async fn get_players(
@@ -507,11 +516,23 @@ pub(super) async fn update_player(
     Query(query): Query<UpdatePlayerQuery>,
     Json(body): Json<PlayerUpdate>,
 ) -> Result<Json<Player>, ApiError> {
+    update_player_state(&state, &session_id, &guild_id, query.no_replace, body)
+        .await
+        .map(Json)
+}
+
+pub async fn update_player_state(
+    state: &AppState,
+    session_id: &str,
+    guild_id: &str,
+    no_replace: bool,
+    body: PlayerUpdate,
+) -> Result<Player, ApiError> {
     let path = format!("/v4/sessions/{session_id}/players/{guild_id}");
     let sess_arc = {
         let sessions = state.sessions.read();
         sessions
-            .get(&session_id)
+            .get(session_id)
             .cloned()
             .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found.", &path))?
     };
@@ -540,23 +561,23 @@ pub(super) async fn update_player(
 
     let filters_changed = body.filters.is_present();
     let audio_player =
-        apply_player_sync_updates(&state, &sess_arc, &session_id, &guild_id, &path, &body)?;
+        apply_player_sync_updates(state, &sess_arc, session_id, guild_id, &path, &body)?;
     resolve_and_play_track(
-        &state,
+        state,
         &audio_player,
-        &session_id,
-        &guild_id,
+        session_id,
+        guild_id,
         &path,
-        query.no_replace,
+        no_replace,
         body,
     )
     .await?;
     if filters_changed {
-        state.send_player_update(&session_id, &guild_id);
+        state.send_player_update(session_id, guild_id);
     }
 
     let sess = sess_arc.lock();
-    let gp = sess.players.get(&guild_id).unwrap();
+    let gp = sess.players.get(guild_id).unwrap();
     if gp.audio.lock().current_track().is_some()
         && !gp
             .voice_conn
@@ -567,23 +588,33 @@ pub(super) async fn update_player(
     }
     let proto = gp.to_protocol_player();
     drop(sess);
-    Ok(Json(proto))
+    Ok(proto)
 }
 
 pub(super) async fn destroy_player(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let Some(sess) = state.sessions.read().get(&session_id).cloned() else {
+    destroy_player_state(&state, &session_id, &guild_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub fn destroy_player_state(
+    state: &AppState,
+    session_id: &str,
+    guild_id: &str,
+) -> Result<bool, ApiError> {
+    let Some(sess) = state.sessions.read().get(session_id).cloned() else {
         return Err(json_error(
             StatusCode::NOT_FOUND,
             "Session not found.",
             &format!("/v4/sessions/{session_id}/players/{guild_id}"),
         ));
     };
-    let removed = sess.lock().players.remove(&guild_id);
-    crate::lyrics::unsubscribe(&state, &session_id, &guild_id);
-    if removed.is_some() {
+    let removed = sess.lock().players.remove(guild_id);
+    crate::lyrics::unsubscribe(state, session_id, guild_id);
+    let destroyed = removed.is_some();
+    if destroyed {
         state.dispatch_plugin_event(serde_json::json!({
             "type": "PlayerDestroyEvent",
             "sessionId": session_id,
@@ -596,5 +627,5 @@ pub(super) async fn destroy_player(
             vc.disconnect();
         }
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(destroyed)
 }

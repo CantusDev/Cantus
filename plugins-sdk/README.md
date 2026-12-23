@@ -52,7 +52,7 @@ Reply with the same `id`:
   "capabilities": { "routeplanner": true, "http_proxy": false, "mirrors": false },
   "limits": { "max_inflight": 32, "max_response_bytes": 8388608 },
   "routes": [
-    { "path": "/v4/loadstream", "methods": ["GET"] },
+    { "path": "/v4/loadstream", "methods": ["GET"], "streaming": true },
     { "path": "/v4/tracks/{id}", "methods": ["GET"] }
   ]
 }
@@ -62,12 +62,23 @@ Reply with the same `id`:
 
 ### Root routes
 
-A plugin can expose routes outside `/v4/plugins/<name>/` by returning them in the handshake's `routes` array. Routes are handled through the plugin's `handle_http` method, require the normal `Authorization` header, and never override a core route; core routes always win and unmatched requests fall through to the plugin table.
+A plugin can expose routes outside `/v4/plugins/<name>/` by returning them in the handshake's `routes` array. Buffered routes are handled through the plugin's `handle_http` method, streaming routes through `handle_http_stream`, and all routes require the normal `Authorization` header and never override a core route; core routes always win and unmatched requests fall through to the plugin table.
 
 - `path` must start with `/`. `{name}` captures one segment and a trailing `{*name}` captures the remaining path (possibly empty).
 - `methods` is optional; omitted or empty accepts every method. A path that matches another method returns `405` with `Allow`.
 - The request passed to `handle_http` contains the actual root `path`, `query`, `headers`, `body`, and a `params` object with captured path parameters.
-- `status`, response `headers`, and `body` returned by `handle_http` are forwarded to the HTTP client. Responses are buffered and size-limited; use a core endpoint for long streaming audio responses.
+- `status`, response `headers`, and `body` returned by `handle_http` are forwarded to the HTTP client. Responses are buffered and size-limited.
+- Set `"streaming": true` on a route to handle it with `handle_http_stream` instead. The host sends the same request object plus a host-assigned `stream_id`. Reply to the RPC with a response head, then send body chunks as notifications:
+
+```json
+{ "id": 7, "result": { "status": 200, "headers": { "content-type": "audio/mpeg" } } }
+{ "method": "http_stream_chunk", "params": { "stream_id": "stream-1", "data": [1, 2, 3] } }
+{ "method": "http_stream_chunk", "params": { "stream_id": "stream-1", "data": [4, 5] } }
+{ "method": "http_stream_end", "params": { "stream_id": "stream-1" } }
+```
+
+`data` is a JSON byte array. A chunk is limited to one quarter of `limits.max_response_bytes` and at most 1 MiB. Send `http_stream_error` with `{ "stream_id", "message" }` to abort a stream after the head; the HTTP client sees a truncated body. If the client disconnects or the response body is dropped, Cantus sends `{ "method": "http_cancel", "params": { "stream_id": "..." } }`; stop producing chunks for that stream. Streaming routes are currently supported by `ipc_process` plugins only.
+
 - Invalid route declarations are logged and ignored. Route changes on re-handshake are not hot-reloaded.
 
 ### Host functions
@@ -90,8 +101,25 @@ Available functions:
 - **`sources.load_search`** — `{ "query": "...", "types": ["track", "playlist"] }` returns a `SearchResult` or `null`.
 - **`sources.load_lyrics`** — `{ "track": "<encoded track>", "skipTrackSource": false }` returns `Lyrics` or `null`.
 - **`sources.open_stream`** — `{ "track": "<encoded track>" }` returns `{ "url", "headers", "hintExt" }` for URL-backed streams. Non-URL streams return `unsupported`.
+- **`sessions.list`** — `{}` returns an array of sessions with `sessionId`, `resuming`, `timeout`, and `players` (guild id list).
+- **`sessions.get`** — `{ "sessionId": "..." }` returns one session summary, or `not_found`.
+- **`sessions.update`** — `{ "sessionId": "...", "resuming"?: bool, "timeout"?: int }` applies session updates and returns `{ "resuming", "timeout" }`.
+- **`players.list`** — `{ "sessionId"?: "..." }` returns an array of `{ "sessionId", "player" }` objects; omit `sessionId` to list every session.
+- **`players.get`** — `{ "sessionId": "...", "guildId": "..." }` returns the Lavalink v4 `Player` object.
+- **`players.update`** — `{ "sessionId": "...", "guildId": "...", "noReplace"?: bool, "body": PlayerUpdate }` creates or updates a player using the same fields and validation as `PATCH /v4/sessions/{session}/players/{guild}`, then returns the updated `Player`. Track changes decode and start playback asynchronously.
+- **`players.destroy`** — `{ "sessionId": "...", "guildId": "..." }` disconnects and removes the player, returning `{ "destroyed": bool }`.
 
-Host call failures use `{ "code", "message" }` with `invalid_request`, `unknown_method`, `source_error`, `unsupported`, or `internal`. Host calls are independent of the service broker and are available to every plugin runtime. WASM guests use the equivalent `env.host_call(ptr, len)` import with `{ "function", "params", "timeoutMs"? }`; it returns `{ "result": ... }` or `{ "error": { "code", "message" } }`.
+Host call failures use `{ "code", "message" }` with `invalid_request`, `forbidden`, `not_found`, `unknown_method`, `source_error`, `unsupported`, `unavailable`, or `internal`. Host calls are independent of the service broker and are available to every plugin runtime. WASM guests use the equivalent `env.host_call(ptr, len)` import with `{ "function", "params", "timeoutMs"? }`; it returns `{ "result": ... }` or `{ "error": { "code", "message" } }`.
+
+A plugin's host function access can be restricted in `cantus.toml`. Patterns match exact names or a trailing `*` prefix, and `denyHostFunctions` always wins:
+
+```toml
+[plugins.my-plugin.host]
+allowHostFunctions = ["sources.*", "players.get", "players.update"]
+denyHostFunctions = ["players.destroy"]
+```
+
+The defaults allow every host function (`allowHostFunctions = ["*"]`).
 
 ### Services
 
@@ -125,7 +153,7 @@ denyStreamHosts = ["localhost", "*.internal"]
 
 ### Errors
 
-Every error is `{ "code", "message" }`. The known codes are `invalid_request`, `unknown_method`, `unsupported`, `not_found`, `cancelled`, `internal`, and `source_error`.
+Every error is `{ "code", "message" }`. The known codes are `invalid_request`, `unknown_method`, `unsupported`, `not_found`, `cancelled`, `forbidden`, `unavailable`, `internal`, and `source_error`.
 
 ### Source methods
 
@@ -160,7 +188,7 @@ Plugins without the capability keep working with a one-time warning, unless `str
 
 ### Conformance suite
 
-`cantus-plugin-conformance` runs an executable spec against any IPC plugin command. It checks the handshake, protocol version, typed capabilities, limits, error shape, `ping`, unknown-method errors, `load_item`, `open_stream`, optional methods, concurrent request IDs, cancellation, clean stdout, process health, and stderr capture.
+`cantus-plugin-conformance` runs an executable spec against any IPC plugin command. It checks the handshake, protocol version, typed capabilities, limits, route declarations, error shape, `ping`, unknown-method errors, `load_item`, `open_stream`, optional methods, `handle_http` and streaming `handle_http_stream`, concurrent request IDs, cancellation, clean stdout, process health, and stderr capture. Plugins that declare a streaming route must implement `handle_http_stream`.
 
 ```bash
 cargo run -p cantus-plugin-conformance -- ./my-plugin
@@ -169,7 +197,7 @@ cargo run -p cantus-plugin-conformance -- --json --timeout-secs 5 -- python3 plu
 
 Exit code `0` means no failures. Add the command to CI so a plugin cannot regress silently.
 
-The repository also ships `scripts/livetest.sh`, which boots a real Cantus node with a mock plugin and verifies the status endpoint, log capture, HTTP proxy, metrics, raw log file, and the conformance suite end to end.
+The repository also ships `scripts/livetest.sh`, which boots a real Cantus node with a mock plugin and verifies the status endpoint, log capture, HTTP proxy, buffered and streaming root routes, metrics, raw log file, and the conformance suite end to end.
 
 ## 2. In-Process C ABI DSP (`dsp_cdylib`)
 
@@ -188,4 +216,4 @@ library = "libmy_dsp.so"
 
 ## 3. WebAssembly (`wasm`)
 
-Wasm plugins use the same JSON-RPC methods as IPC plugins and can declare root `routes` in their handshake. They can import `env.log(level, ptr, len)` (0 trace, 1 debug, 2 info, 3 warn, 4 error) to write to the main log and `env.host_call(ptr, len)` to call the host source functions. They can only perform HTTP through the host `env.http_request` import, so host-mediated media fetch is bound to the route planner address, but the guest's own sockets cannot be.
+Wasm plugins use the same JSON-RPC methods as IPC plugins and can declare root `routes` in their handshake. They can import `env.log(level, ptr, len)` (0 trace, 1 debug, 2 info, 3 warn, 4 error) to write to the main log and `env.host_call(ptr, len)` to call the host functions. They can only perform HTTP through the host `env.http_request` import, so host-mediated media fetch is bound to the route planner address, but the guest's own sockets cannot be.

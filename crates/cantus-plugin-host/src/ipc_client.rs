@@ -4,7 +4,7 @@ use crate::plugin_routes::{normalize_routes, route_summary};
 use crate::stream_resolver::{ensure_load_result_encoded, resolve_open_stream};
 use async_trait::async_trait;
 use cantus_plugin_api::PLUGIN_PROTOCOL_VERSION;
-use cantus_plugin_api::proto::{HandshakeResponse, HttpRequest, HttpResponse};
+use cantus_plugin_api::proto::{HandshakeResponse, HttpRequest, HttpResponse, HttpStreamHead};
 use cantus_protocol::{DecodedTrackData, LoadResult, Message};
 use cantus_sources::{
     OpenedAudioStream, RoutePlanner, SourceError, SourceManager, SourceManagerRegistry,
@@ -94,6 +94,10 @@ impl PendingState {
     }
 }
 
+type HttpStreamChunk = Result<Vec<u8>, String>;
+type HttpStreamSender = mpsc::UnboundedSender<HttpStreamChunk>;
+type HttpStreams = HashMap<String, HttpStreamSender>;
+
 struct ConnectionShared {
     pending: Mutex<PendingState>,
     cancelled: Mutex<VecDeque<u64>>,
@@ -105,6 +109,41 @@ struct ConnectionShared {
     host: Arc<HostBridge>,
     writer: mpsc::UnboundedSender<String>,
     outbound: Arc<Semaphore>,
+    streams: Mutex<HttpStreams>,
+    next_stream: AtomicU64,
+    max_stream_chunk_bytes: usize,
+}
+
+const MAX_HTTP_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+
+pub struct PluginHttpStream {
+    pub status: u32,
+    pub headers: HashMap<String, String>,
+    pub chunks: mpsc::UnboundedReceiver<HttpStreamChunk>,
+    pub cancel: HttpStreamCancel,
+}
+
+pub struct HttpStreamCancel {
+    shared: Arc<ConnectionShared>,
+    writer: mpsc::UnboundedSender<String>,
+    stream_id: String,
+}
+
+impl Drop for HttpStreamCancel {
+    fn drop(&mut self) {
+        let removed = self.shared.streams.lock().remove(&self.stream_id);
+        if removed.is_some() {
+            send_http_cancel(&self.writer, &self.stream_id);
+        }
+    }
+}
+
+fn send_http_cancel(writer: &mpsc::UnboundedSender<String>, stream_id: &str) {
+    let line = json!({
+        "method": "http_cancel",
+        "params": { "stream_id": stream_id }
+    });
+    let _ = writer.send(format!("{line}\n"));
 }
 
 const CANCELLED_MEMORY: usize = 64;
@@ -430,6 +469,10 @@ impl ConnectionShared {
         }
         *self.close_reason.lock() = Some(reason.to_string());
         self.pending.lock().fail_all(reason);
+        let streams: Vec<_> = self.streams.lock().drain().map(|(_, tx)| tx).collect();
+        for tx in streams {
+            let _ = tx.send(Err(reason.to_string()));
+        }
     }
 
     fn is_closed(&self) -> bool {
@@ -792,6 +835,61 @@ fn handle_host_call(shared: &Arc<ConnectionShared>, value: &Value) {
     });
 }
 
+fn handle_http_stream_notification(shared: &Arc<ConnectionShared>, method: &str, value: &Value) {
+    let params = value.get("params").cloned().unwrap_or(Value::Null);
+    let Some(stream_id) = params.get("stream_id").and_then(Value::as_str) else {
+        return;
+    };
+    match method {
+        "http_stream_chunk" => {
+            let sender = shared.streams.lock().get(stream_id).cloned();
+            let Some(sender) = sender else {
+                return;
+            };
+            let data = match params
+                .get("data")
+                .cloned()
+                .map(serde_json::from_value::<Vec<u8>>)
+            {
+                Some(Ok(data)) if data.len() <= shared.max_stream_chunk_bytes => data,
+                Some(Ok(data)) => {
+                    let message = format!(
+                        "HTTP stream chunk is {} bytes, limit is {} bytes",
+                        data.len(),
+                        shared.max_stream_chunk_bytes
+                    );
+                    shared.streams.lock().remove(stream_id);
+                    let _ = sender.send(Err(message));
+                    return;
+                }
+                _ => {
+                    shared.streams.lock().remove(stream_id);
+                    let _ = sender.send(Err("invalid HTTP stream chunk data".to_string()));
+                    return;
+                }
+            };
+            if sender.send(Ok(data)).is_err() && shared.streams.lock().remove(stream_id).is_some() {
+                send_http_cancel(&shared.writer, stream_id);
+            }
+        }
+        "http_stream_end" => {
+            shared.streams.lock().remove(stream_id);
+        }
+        "http_stream_error" => {
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("plugin HTTP stream failed")
+                .to_string();
+            let sender = shared.streams.lock().remove(stream_id);
+            if let Some(sender) = sender {
+                let _ = sender.send(Err(message));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn error_message(error: &Value) -> String {
     if let Some(message) = error.get("message").and_then(Value::as_str) {
         return error
@@ -846,6 +944,11 @@ fn handle_stdout_line(line: &str, shared: &Arc<ConnectionShared>, log: &Arc<Mute
             }
         } else if method == "host_call" {
             handle_host_call(shared, &value);
+        } else if matches!(
+            method,
+            "http_stream_chunk" | "http_stream_end" | "http_stream_error"
+        ) {
+            handle_http_stream_notification(shared, method, &value);
         } else {
             log.lock()
                 .stdout_line(&format!("unexpected notification method: {method}"));
@@ -1283,6 +1386,86 @@ impl IpcPluginHandle {
         Ok(serde_json::from_value(resp)?)
     }
 
+    /// Forwards an HTTP request to the plugin's streaming `handle_http_stream` handler.
+    ///
+    /// The plugin first returns an [`HttpStreamHead`](cantus_plugin_api::proto::HttpStreamHead)
+    /// through the RPC response, then sends body chunks through `http_stream_chunk`
+    /// notifications followed by `http_stream_end` or `http_stream_error`.
+    ///
+    /// # Errors
+    /// Returns [`PluginHostError`] if the RPC call or response head fails.
+    pub async fn handle_http_stream(
+        &self,
+        mut req: HttpRequest,
+    ) -> Result<PluginHttpStream, PluginHostError> {
+        if self.health.lock().quarantined {
+            return Err(PluginHostError::Unavailable("plugin is quarantined".into()));
+        }
+        let mut retried = false;
+        loop {
+            let Some(connection) = self.connection() else {
+                return Err(PluginHostError::Unavailable(
+                    "plugin has no connection".into(),
+                ));
+            };
+            let seq = connection
+                .shared
+                .next_stream
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            let stream_id = format!("stream-{seq}");
+            req.stream_id.clone_from(&stream_id);
+            let (tx, rx) = mpsc::unbounded_channel();
+            connection
+                .shared
+                .streams
+                .lock()
+                .insert(stream_id.clone(), tx);
+            let cancel = HttpStreamCancel {
+                shared: Arc::clone(&connection.shared),
+                writer: connection.writer.clone(),
+                stream_id,
+            };
+            let params = serde_json::to_value(&req)?;
+            let result = connection
+                .request("handle_http_stream", params, DEFAULT_CALL_TIMEOUT)
+                .await;
+            match result {
+                Ok(value) => {
+                    let head = match serde_json::from_value::<HttpStreamHead>(value) {
+                        Ok(head) => head,
+                        Err(error) => {
+                            drop(cancel);
+                            self.note_failure(&PluginHostError::Plugin(error.to_string()));
+                            return Err(error.into());
+                        }
+                    };
+                    self.note_success();
+                    return Ok(PluginHttpStream {
+                        status: head.status,
+                        headers: head.headers,
+                        chunks: rx,
+                        cancel,
+                    });
+                }
+                Err(error @ PluginHostError::Unavailable(_)) => {
+                    drop(cancel);
+                    self.note_failure(&error);
+                    if retried {
+                        return Err(error);
+                    }
+                    retried = true;
+                    self.restart_once().await?;
+                }
+                Err(error) => {
+                    drop(cancel);
+                    self.note_failure(&error);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn status(&self) -> PluginRuntimeStatus {
         let health = self.health.lock();
@@ -1376,6 +1559,9 @@ async fn connect(
         host,
         writer: writer.clone(),
         outbound: Arc::new(Semaphore::new(MAX_PENDING_SERVICE_CALLS)),
+        streams: Mutex::new(HashMap::new()),
+        next_stream: AtomicU64::new(0),
+        max_stream_chunk_bytes: (response_limit / 4).clamp(1, MAX_HTTP_STREAM_CHUNK_BYTES),
     });
     spawn_stdout_reader(
         stdout,

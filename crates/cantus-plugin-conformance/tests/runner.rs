@@ -44,6 +44,54 @@ async fn reference_plugin_passes() {
             .iter()
             .any(|check| { check.name == "handle_http" && check.status == CheckStatus::Pass })
     );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| { check.name == "handshake.routes" && check.status == CheckStatus::Pass })
+    );
+    assert!(
+        report.checks.iter().any(|check| {
+            check.name == "handle_http_stream" && check.status == CheckStatus::Pass
+        })
+    );
+}
+
+#[tokio::test]
+async fn declared_streaming_route_requires_handler() {
+    if !python_available() {
+        return;
+    }
+    let report = run(&fixture("missing_stream_plugin.py"), Duration::from_secs(5)).await;
+    report.print_human();
+    assert!(report.failed());
+    assert!(report.checks.iter().any(|check| {
+        check.name == "handle_http_stream"
+            && check.status == CheckStatus::Fail
+            && check.detail.contains("declared streaming route")
+    }));
+}
+
+#[tokio::test]
+async fn host_call_notifications_are_answered() {
+    if !python_available() {
+        return;
+    }
+    let report = run(&fixture("host_call_plugin.py"), Duration::from_secs(5)).await;
+    report.print_human();
+    assert!(!report.failed(), "unexpected failures: {report:?}");
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.name == "handle_http" && check.status == CheckStatus::Pass)
+    );
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| { check.name == "response_ids" && check.status == CheckStatus::Pass })
+    );
 }
 
 #[tokio::test]

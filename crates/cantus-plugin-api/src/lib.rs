@@ -19,6 +19,10 @@ pub mod proto {
         /// `/v4/tracks/{id}` fills `id`.
         #[serde(default)]
         pub params: HashMap<String, String>,
+        /// Host-assigned stream id for `handle_http_stream` requests. Chunks and the
+        /// end marker sent by the plugin must carry this id.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        pub stream_id: String,
     }
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -26,6 +30,14 @@ pub mod proto {
         pub status: u32,
         pub headers: HashMap<String, String>,
         pub body: Vec<u8>,
+    }
+
+    /// Response head returned by `handle_http_stream` before body chunks are sent.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct HttpStreamHead {
+        pub status: u32,
+        #[serde(default)]
+        pub headers: HashMap<String, String>,
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +49,10 @@ pub mod proto {
         /// Allowed HTTP methods. Empty means every method.
         #[serde(default)]
         pub methods: Vec<String>,
+        /// Handle the route through `handle_http_stream` instead of buffering the
+        /// response through `handle_http`.
+        #[serde(default)]
+        pub streaming: bool,
     }
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -97,7 +113,7 @@ pub mod proto {
 
 pub use dsp_abi::{CANTUS_DSP_ABI_VERSION, CANTUS_DSP_SYMBOL, CantusDspEntryFn, CantusDspVTable};
 pub use manifest::{PluginManifest, PluginRuntime};
-pub use proto::{Capabilities, HandshakeResponse, HttpRoute, Limits};
+pub use proto::{Capabilities, HandshakeResponse, HttpRoute, HttpStreamHead, Limits};
 
 #[cfg(test)]
 mod tests {
@@ -121,6 +137,7 @@ mod tests {
         }))
         .unwrap();
         assert!(request.params.is_empty());
+        assert!(request.stream_id.is_empty());
     }
 
     #[test]
@@ -129,5 +146,14 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "path": "/v4/loadstream" })).unwrap();
         assert_eq!(route.path, "/v4/loadstream");
         assert_eq!(route.methods, Vec::<String>::new());
+        assert!(!route.streaming);
+
+        let streaming: HttpRoute = serde_json::from_value(serde_json::json!({
+            "path": "/v4/loadstream",
+            "methods": ["GET"],
+            "streaming": true,
+        }))
+        .unwrap();
+        assert!(streaming.streaming);
     }
 }
