@@ -615,14 +615,7 @@ enum CommandOutcome {
     SeekFailed,
 }
 
-fn apply_command(
-    command: WorkerCommand,
-    decoder: &mut AnyDecoder,
-    filters: &mut FilterChain,
-    volume: &mut i32,
-    epoch: &mut u64,
-    position_ms: &mut u64,
-) -> CommandOutcome {
+fn apply_command(state: &mut DecodeState, command: WorkerCommand) -> CommandOutcome {
     match command {
         WorkerCommand::Stop => return CommandOutcome::Stop,
         WorkerCommand::Seek {
@@ -630,12 +623,16 @@ fn apply_command(
             epoch: next_epoch,
             ack,
         } => {
-            *epoch = next_epoch;
-            let result = decoder.seek(target);
+            state.epoch = next_epoch;
+            let result = state.decoder.seek(target);
             let applied = result.is_ok();
             if applied {
-                *position_ms = target;
-                filters.reset();
+                state.position_ms = target;
+                state.filters.reset();
+                state.pending.clear();
+                state.pending_opus = None;
+                state.input_eof = false;
+                state.pace.reset();
             }
             let _ = ack.send(result.map_err(|e| e.to_string()));
             return if applied {
@@ -648,15 +645,15 @@ fn apply_command(
             volume: next_volume,
             epoch: next_epoch,
         } => {
-            *epoch = next_epoch;
-            *volume = next_volume;
+            state.epoch = next_epoch;
+            state.volume = next_volume;
         }
         WorkerCommand::Filters {
             filters: next_filters,
             epoch: next_epoch,
         } => {
-            *epoch = next_epoch;
-            *filters = *next_filters;
+            state.epoch = next_epoch;
+            state.filters = *next_filters;
         }
     }
     CommandOutcome::Continue
@@ -713,123 +710,138 @@ impl DecodePacer {
     }
 }
 
-fn apply_worker_command(
-    command: WorkerCommand,
-    decoder: &mut AnyDecoder,
-    filters: &mut FilterChain,
-    volume: &mut i32,
-    epoch: &mut u64,
-    position_ms: &mut u64,
-    pace: &mut DecodePacer,
-) -> bool {
-    match apply_command(command, decoder, filters, volume, epoch, position_ms) {
-        CommandOutcome::Stop => false,
-        CommandOutcome::SeekApplied => {
-            pace.reset();
-            true
-        }
-        CommandOutcome::Continue | CommandOutcome::SeekFailed => true,
-    }
-}
-
-fn drain_worker_controls(
-    controls: &Receiver<WorkerCommand>,
-    decoder: &mut AnyDecoder,
-    filters: &mut FilterChain,
-    volume: &mut i32,
-    epoch: &mut u64,
-    position_ms: &mut u64,
-    pace: &mut DecodePacer,
-) -> bool {
-    while let Ok(command) = controls.try_recv() {
-        if !apply_worker_command(command, decoder, filters, volume, epoch, position_ms, pace) {
-            return false;
-        }
-    }
-    true
-}
-
-fn emit_passthrough_frame(
-    opus: Vec<u8>,
-    frames: &SyncSender<WorkerOutput>,
-    position_ms: &mut u64,
-    epoch: u64,
-) -> bool {
-    if frames
-        .send(WorkerOutput::Frame {
-            opus,
-            position_ms: *position_ms,
-            epoch,
-        })
-        .is_err()
-    {
-        return false;
-    }
-    *position_ms = position_ms.saturating_add(FRAME_DURATION_MS);
-    true
-}
-
-fn emit_decoded_frame(
-    pcm: &mut PcmBuffer,
+struct DecodeState {
+    decoder: AnyDecoder,
+    encoder: OpusFrameEncoder,
+    filters: FilterChain,
     volume: i32,
-    filters: &mut FilterChain,
-    encoder: &mut OpusFrameEncoder,
-    frames: &SyncSender<WorkerOutput>,
-    position_ms: &mut u64,
     epoch: u64,
-) -> bool {
-    if volume != 100 {
-        let scale = f32::from(i16::try_from(volume).unwrap_or(100)) / 100.0;
-        for channel in &mut pcm.channels {
-            for sample in channel.iter_mut() {
-                *sample *= scale;
-            }
+    position_ms: u64,
+    pending: PcmBuffer,
+    pending_opus: Option<Vec<u8>>,
+    input_eof: bool,
+    stuck: u64,
+    pace: DecodePacer,
+    pcm: PcmBuffer,
+    output: PcmBuffer,
+}
+
+impl DecodeState {
+    fn new(params: WorkerParams) -> Self {
+        Self {
+            decoder: params.decoder,
+            encoder: params.encoder,
+            filters: params.filters,
+            volume: params.volume,
+            epoch: 1,
+            position_ms: params.position_ms,
+            pending: PcmBuffer::with_capacity(FRAME_SAMPLES * 2),
+            pending_opus: None,
+            input_eof: false,
+            stuck: 0,
+            pace: DecodePacer::new(),
+            pcm: PcmBuffer::with_capacity(FRAME_SAMPLES),
+            output: PcmBuffer::with_capacity(FRAME_SAMPLES),
         }
     }
-    if filters.is_enabled() {
-        filters.process(&mut pcm.channels, 0, FRAME_SAMPLES);
-    }
-    if let Ok(opus) = encoder.encode_pcm(pcm) {
+
+    fn emit_passthrough(&mut self, opus: Vec<u8>, frames: &SyncSender<WorkerOutput>) -> bool {
         if frames
             .send(WorkerOutput::Frame {
                 opus,
-                position_ms: *position_ms,
-                epoch,
+                position_ms: self.position_ms,
+                epoch: self.epoch,
             })
             .is_err()
         {
             return false;
         }
-        *position_ms = position_ms.saturating_add(FRAME_DURATION_MS);
+        self.position_ms = self.position_ms.saturating_add(FRAME_DURATION_MS);
         true
-    } else {
-        frames.send(WorkerOutput::Loss { epoch }).is_ok()
+    }
+
+    fn emit_pending(&mut self, frames: &SyncSender<WorkerOutput>) -> bool {
+        let take = self.pending.len().min(FRAME_SAMPLES);
+        for (output, pending) in self
+            .output
+            .channels
+            .iter_mut()
+            .zip(&mut self.pending.channels)
+        {
+            output.clear();
+            output.extend(pending.drain(..take));
+            if take < FRAME_SAMPLES {
+                output.resize(FRAME_SAMPLES, 0.0);
+            }
+        }
+        if self.filters.is_enabled() {
+            self.filters
+                .process_output(&mut self.output.channels, 0, FRAME_SAMPLES);
+        }
+        if let Ok(opus) = self.encoder.encode_pcm(&self.output) {
+            if frames
+                .send(WorkerOutput::Frame {
+                    opus,
+                    position_ms: self.position_ms,
+                    epoch: self.epoch,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            self.position_ms = self.position_ms.saturating_add(FRAME_DURATION_MS);
+            true
+        } else {
+            frames
+                .send(WorkerOutput::Loss { epoch: self.epoch })
+                .is_ok()
+        }
     }
 }
 
+fn scale_volume(pcm: &mut PcmBuffer, volume: i32) {
+    if volume == 100 {
+        return;
+    }
+    let scale = f32::from(i16::try_from(volume).unwrap_or(100)) / 100.0;
+    for channel in &mut pcm.channels {
+        for sample in channel.iter_mut() {
+            *sample *= scale;
+        }
+    }
+}
+
+fn drain_worker_controls(state: &mut DecodeState, controls: &Receiver<WorkerCommand>) -> bool {
+    while let Ok(command) = controls.try_recv() {
+        if matches!(apply_command(state, command), CommandOutcome::Stop) {
+            return false;
+        }
+    }
+    true
+}
+
 fn wait_after_eof(
-    decoder: &mut AnyDecoder,
-    filters: &mut FilterChain,
-    volume: &mut i32,
-    epoch: &mut u64,
-    position_ms: &mut u64,
+    state: &mut DecodeState,
     frames: &SyncSender<WorkerOutput>,
     controls: &Receiver<WorkerCommand>,
 ) -> bool {
-    let mut end_epoch = *epoch;
+    let mut end_epoch = state.epoch;
     loop {
         let Ok(command) = controls.recv() else {
             return false;
         };
-        match apply_command(command, decoder, filters, volume, epoch, position_ms) {
+        match apply_command(state, command) {
             CommandOutcome::Stop => return false,
             CommandOutcome::SeekApplied => return true,
             CommandOutcome::Continue | CommandOutcome::SeekFailed => {
-                if *epoch != end_epoch {
-                    if frames.send(WorkerOutput::End { epoch: *epoch }).is_err() {
+                if state.epoch != end_epoch {
+                    if frames
+                        .send(WorkerOutput::End { epoch: state.epoch })
+                        .is_err()
+                    {
                         return false;
                     }
-                    end_epoch = *epoch;
+                    end_epoch = state.epoch;
                 }
             }
         }
@@ -841,102 +853,88 @@ fn decode_worker(
     frames: &SyncSender<WorkerOutput>,
     controls: &Receiver<WorkerCommand>,
 ) {
-    let WorkerParams {
-        mut decoder,
-        mut encoder,
-        mut filters,
-        mut volume,
-        mut position_ms,
-        stuck_threshold_frames,
-    } = params;
-    let mut pcm = PcmBuffer::with_capacity(FRAME_SAMPLES);
-    let mut epoch = 1u64;
-    let mut stuck = 0u64;
-    let mut pace = DecodePacer::new();
+    let stuck_threshold_frames = params.stuck_threshold_frames;
+    let mut state = DecodeState::new(params);
 
     loop {
-        if !drain_worker_controls(
-            controls,
-            &mut decoder,
-            &mut filters,
-            &mut volume,
-            &mut epoch,
-            &mut position_ms,
-            &mut pace,
-        ) {
+        if !drain_worker_controls(&mut state, controls) {
             return;
         }
 
-        if let Some(wait) = pace.take() {
-            match controls.recv_timeout(wait) {
-                Ok(command) => {
-                    if !apply_worker_command(
-                        command,
-                        &mut decoder,
-                        &mut filters,
-                        &mut volume,
-                        &mut epoch,
-                        &mut position_ms,
-                        &mut pace,
-                    ) {
-                        return;
+        let ready = state.pending_opus.is_some()
+            || state.pending.len() >= FRAME_SAMPLES
+            || (state.input_eof && !state.pending.is_empty());
+        if ready {
+            if let Some(wait) = state.pace.take() {
+                match controls.recv_timeout(wait) {
+                    Ok(command) => {
+                        if matches!(apply_command(&mut state, command), CommandOutcome::Stop) {
+                            return;
+                        }
                     }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                continue;
+            }
+            let ok = if let Some(opus) = state.pending_opus.take() {
+                state.emit_passthrough(opus, frames)
+            } else {
+                state.emit_pending(frames)
+            };
+            if !ok {
+                return;
             }
             continue;
         }
 
-        let passthrough_allowed = volume == 100 && !filters.is_enabled();
-        match decoder.read_next(&mut pcm, passthrough_allowed) {
+        if state.input_eof {
+            if frames
+                .send(WorkerOutput::End { epoch: state.epoch })
+                .is_err()
+            {
+                return;
+            }
+            if !wait_after_eof(&mut state, frames, controls) {
+                return;
+            }
+            state.pace.reset();
+            continue;
+        }
+
+        let passthrough_allowed = state.volume == 100 && !state.filters.is_enabled();
+        match state.decoder.read_next(&mut state.pcm, passthrough_allowed) {
             Ok(NextFrame::Opus(opus)) => {
-                stuck = 0;
-                if !emit_passthrough_frame(opus, frames, &mut position_ms, epoch) {
-                    return;
-                }
+                state.stuck = 0;
+                state.pending_opus = Some(opus);
             }
             Ok(NextFrame::Pcm) => {
-                stuck = 0;
-                if !emit_decoded_frame(
-                    &mut pcm,
-                    volume,
-                    &mut filters,
-                    &mut encoder,
-                    frames,
-                    &mut position_ms,
-                    epoch,
-                ) {
-                    return;
-                }
+                state.stuck = 0;
+                scale_volume(&mut state.pcm, state.volume);
+                state.filters.process_input(
+                    &mut state.pcm.channels,
+                    0,
+                    FRAME_SAMPLES,
+                    &mut state.pending,
+                );
             }
             Ok(NextFrame::Eof) => {
-                if frames.send(WorkerOutput::End { epoch }).is_err() {
-                    return;
-                }
-                if !wait_after_eof(
-                    &mut decoder,
-                    &mut filters,
-                    &mut volume,
-                    &mut epoch,
-                    &mut position_ms,
-                    frames,
-                    controls,
-                ) {
-                    return;
-                }
-                pace.reset();
+                state.input_eof = true;
+                state.filters.flush(&mut state.pending);
             }
             Err(error) => {
-                stuck += 1;
-                if stuck >= stuck_threshold_frames {
+                state.stuck += 1;
+                if state.stuck >= stuck_threshold_frames {
                     let _ = frames.send(WorkerOutput::Error {
                         message: error.to_string(),
-                        epoch,
+                        epoch: state.epoch,
                     });
                     return;
                 }
-                if frames.send(WorkerOutput::Loss { epoch }).is_err() {
+                if frames
+                    .send(WorkerOutput::Loss { epoch: state.epoch })
+                    .is_err()
+                {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(FRAME_DURATION_MS));

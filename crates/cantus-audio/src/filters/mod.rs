@@ -9,6 +9,7 @@ pub mod tremolo;
 pub mod vibrato;
 pub mod volume;
 
+use crate::format::PcmBuffer;
 use cantus_protocol::Filters;
 use std::collections::HashMap;
 
@@ -52,7 +53,10 @@ pub trait DspPluginFactory: Send + Sync {
 
 #[derive(Default)]
 pub struct FilterChain {
-    filters: Vec<Box<dyn PcmFilter>>,
+    before_timescale: Vec<Box<dyn PcmFilter>>,
+    timescale: Option<timescale::TimescaleFilter>,
+    after_timescale: Vec<Box<dyn PcmFilter>>,
+    fixed_pending: PcmBuffer,
     pub raw: Filters,
 }
 
@@ -62,12 +66,14 @@ impl FilterChain {
         cfg: Filters,
         plugin_factories: &HashMap<String, Arc<dyn DspPluginFactory>>,
     ) -> Self {
-        let mut filters: Vec<Box<dyn PcmFilter>> = Vec::new();
+        let mut before_timescale: Vec<Box<dyn PcmFilter>> = Vec::new();
+        let mut after_timescale: Vec<Box<dyn PcmFilter>> = Vec::new();
+        let mut timescale = None;
 
         if let Some(vol) = cfg.volume.into_option()
             && (vol - 1.0).abs() > f32::EPSILON
         {
-            filters.push(Box::new(volume::VolumeFilter::new(vol)));
+            before_timescale.push(Box::new(volume::VolumeFilter::new(vol)));
         }
 
         if let Some(bands) = cfg.equalizer.as_ref().into_option() {
@@ -82,12 +88,12 @@ impl FilterChain {
                 }
             }
             if any_non_zero {
-                filters.push(Box::new(equalizer::EqualizerFilter::new(arr)));
+                before_timescale.push(Box::new(equalizer::EqualizerFilter::new(arr)));
             }
         }
 
         if let Some(Some(k)) = cfg.karaoke.into_option() {
-            filters.push(Box::new(karaoke::KaraokeFilter::new(k)));
+            before_timescale.push(Box::new(karaoke::KaraokeFilter::new(k)));
         }
 
         if let Some(Some(t)) = cfg.timescale.into_option()
@@ -95,67 +101,157 @@ impl FilterChain {
                 || (t.pitch - 1.0).abs() > 1e-6
                 || (t.rate - 1.0).abs() > 1e-6)
         {
-            filters.push(Box::new(timescale::TimescaleFilter::new(t)));
+            timescale = Some(timescale::TimescaleFilter::new(t));
         }
 
         if let Some(Some(tr)) = cfg.tremolo.into_option()
             && tr.depth != 0.0
         {
-            filters.push(Box::new(tremolo::TremoloFilter::new(tr)));
+            after_timescale.push(Box::new(tremolo::TremoloFilter::new(tr)));
         }
 
         if let Some(Some(v)) = cfg.vibrato.into_option()
             && v.depth != 0.0
         {
-            filters.push(Box::new(vibrato::VibratoFilter::new(v)));
+            after_timescale.push(Box::new(vibrato::VibratoFilter::new(v)));
         }
 
         if let Some(Some(d)) = cfg.distortion.into_option() {
-            filters.push(Box::new(distortion::DistortionFilter::new(d)));
+            after_timescale.push(Box::new(distortion::DistortionFilter::new(d)));
         }
 
         if let Some(Some(r)) = cfg.rotation.into_option()
             && r.rotation_hz != 0.0
         {
-            filters.push(Box::new(rotation::RotationFilter::new(r)));
+            after_timescale.push(Box::new(rotation::RotationFilter::new(r)));
         }
 
         if let Some(Some(cm)) = cfg.channel_mix.into_option() {
-            filters.push(Box::new(channel_mix::ChannelMixFilter::new(cm)));
+            after_timescale.push(Box::new(channel_mix::ChannelMixFilter::new(cm)));
         }
 
         if let Some(Some(lp)) = cfg.low_pass.into_option()
             && lp.smoothing > 1.0
         {
-            filters.push(Box::new(low_pass::LowPassFilter::new(lp)));
+            after_timescale.push(Box::new(low_pass::LowPassFilter::new(lp)));
         }
 
         for (name, json) in &cfg.plugin_filters {
             if let Some(factory) = plugin_factories.get(name)
                 && let Some(filter) = factory.build(json)
             {
-                filters.push(filter);
+                after_timescale.push(filter);
             }
         }
 
-        Self { filters, raw: cfg }
+        Self {
+            before_timescale,
+            timescale,
+            after_timescale,
+            fixed_pending: PcmBuffer::with_capacity(0),
+            raw: cfg,
+        }
     }
 
     #[must_use]
     pub fn is_enabled(&self) -> bool {
-        !self.filters.is_empty()
+        self.timescale.is_some()
+            || !self.before_timescale.is_empty()
+            || !self.after_timescale.is_empty()
     }
 
+    #[must_use]
+    pub const fn has_timescale(&self) -> bool {
+        self.timescale.is_some()
+    }
+
+    /// Processes a fixed-length frame through all filters, buffering any
+    /// variable-rate samples between calls.
     pub fn process(&mut self, channels: &mut [Vec<f32>; 2], offset: usize, len: usize) {
-        for filter in &mut self.filters {
+        for filter in &mut self.before_timescale {
+            filter.process(channels, offset, len);
+        }
+        if self.timescale.is_some() {
+            {
+                let input_left = &channels[0][offset..offset + len];
+                let input_right = &channels[1][offset..offset + len];
+                let Self {
+                    timescale,
+                    fixed_pending,
+                    ..
+                } = self;
+                if let Some(ts) = timescale {
+                    let [pending_left, pending_right] = &mut fixed_pending.channels;
+                    ts.process_into(input_left, input_right, pending_left, pending_right);
+                }
+            }
+            let available = self.fixed_pending.len();
+            let take = len.min(available);
+            for (channel, pending) in channels.iter_mut().zip(&mut self.fixed_pending.channels) {
+                for (dst, src) in channel[offset..offset + take]
+                    .iter_mut()
+                    .zip(pending.iter().copied())
+                {
+                    *dst = src;
+                }
+                channel[offset + take..offset + len].fill(0.0);
+                pending.drain(..take);
+            }
+        }
+        for filter in &mut self.after_timescale {
+            filter.process(channels, offset, len);
+        }
+    }
+
+    /// Runs the input-side filters and appends variable-length resampled
+    /// samples to `pending`.
+    pub fn process_input(
+        &mut self,
+        channels: &mut [Vec<f32>; 2],
+        offset: usize,
+        len: usize,
+        pending: &mut PcmBuffer,
+    ) {
+        for filter in &mut self.before_timescale {
+            filter.process(channels, offset, len);
+        }
+        let input_left = &channels[0][offset..offset + len];
+        let input_right = &channels[1][offset..offset + len];
+        let [pending_left, pending_right] = &mut pending.channels;
+        if let Some(ts) = &mut self.timescale {
+            ts.process_into(input_left, input_right, pending_left, pending_right);
+        } else {
+            pending_left.extend_from_slice(input_left);
+            pending_right.extend_from_slice(input_right);
+        }
+    }
+
+    /// Flushes buffered samples from the timescale stage at end of stream.
+    pub fn flush(&mut self, pending: &mut PcmBuffer) {
+        let [pending_left, pending_right] = &mut pending.channels;
+        if let Some(ts) = &mut self.timescale {
+            ts.flush_into(pending_left, pending_right);
+        }
+    }
+
+    /// Runs the output-side filters on a complete frame popped from `pending`.
+    pub fn process_output(&mut self, channels: &mut [Vec<f32>; 2], offset: usize, len: usize) {
+        for filter in &mut self.after_timescale {
             filter.process(channels, offset, len);
         }
     }
 
     pub fn reset(&mut self) {
-        for filter in &mut self.filters {
+        for filter in &mut self.before_timescale {
             filter.reset();
         }
+        if let Some(ts) = &mut self.timescale {
+            ts.reset();
+        }
+        for filter in &mut self.after_timescale {
+            filter.reset();
+        }
+        self.fixed_pending.clear();
     }
 }
 

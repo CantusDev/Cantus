@@ -92,6 +92,52 @@ fn all_ten_filters_process_without_nan_or_panic() {
 }
 
 #[test]
+fn timescale_rate_resamples_continuously_without_frame_discontinuities() {
+    let frames = 50usize;
+    let input_samples = frames * FRAME_SAMPLES;
+    let mut chain = FilterChain::from_protocol(
+        Filters {
+            timescale: Some(Timescale {
+                speed: 1.0,
+                pitch: 1.0,
+                rate: 0.9,
+            })
+            .into(),
+            ..Filters::default()
+        },
+        &HashMap::new(),
+    );
+    let mut pending = PcmBuffer::with_capacity(FRAME_SAMPLES * 2);
+    let mut frame = PcmBuffer::zeroed(FRAME_SAMPLES);
+    for frame_index in 0..frames {
+        for i in 0..FRAME_SAMPLES {
+            let sample_index = frame_index * FRAME_SAMPLES + i;
+            let index = f32::from(u16::try_from(sample_index).unwrap());
+            let sample = (std::f32::consts::TAU * 440.0 * index / 48_000.0).sin() * 0.5;
+            frame.channels[0][i] = sample;
+            frame.channels[1][i] = sample;
+        }
+        chain.process_input(&mut frame.channels, 0, FRAME_SAMPLES, &mut pending);
+    }
+    chain.flush(&mut pending);
+
+    let expected_len = (input_samples * 10).div_ceil(9);
+    assert!(
+        pending.len().abs_diff(expected_len) <= 1,
+        "rate 0.9 should stretch duration: got {}, expected {expected_len}",
+        pending.len()
+    );
+    let max_step = pending.channels[0]
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_step < 0.1,
+        "resampled waveform must stay continuous across frame boundaries, max step {max_step}"
+    );
+}
+
+#[test]
 fn wav_decode_and_opus_encode_pipeline() {
     let wav = make_sine_wav(440, 100);
     let mut decoder = SymphoniaDecoder::open(Box::new(Cursor::new(wav)), Some("wav")).unwrap();
@@ -106,6 +152,54 @@ fn wav_decode_and_opus_encode_pipeline() {
         frames += 1;
     }
     assert_eq!(frames, 5); // 100ms / 20ms = 5 frames
+}
+
+#[test]
+fn player_timescale_slows_track_and_finishes_cleanly() {
+    let wav = make_sine_wav(440, 300);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut player = AudioPlayer::new(
+        "session".into(),
+        "999".into(),
+        Arc::new(HashMap::new()),
+        tx,
+        5000,
+        10,
+    )
+    .unwrap();
+    player.set_filters(Filters {
+        timescale: Some(Timescale {
+            speed: 1.0,
+            pitch: 1.0,
+            rate: 0.9,
+        })
+        .into(),
+        ..Filters::default()
+    });
+    player
+        .play(
+            test_track(300),
+            Box::new(Cursor::new(wav)),
+            Some("wav"),
+            None,
+            None,
+        )
+        .unwrap();
+    let frames = drain_player(&mut player, 1000);
+    assert_eq!(frames, 17);
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        PlayerEvent::TrackEnd {
+            reason: AudioTrackEndReason::Finished,
+            ..
+        }
+    )));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::TrackException { .. }))
+    );
 }
 
 #[test]

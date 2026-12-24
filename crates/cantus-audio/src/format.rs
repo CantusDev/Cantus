@@ -7,7 +7,7 @@ pub const FRAME_DURATION_MS: u64 = 20;
 pub const SILENCE_OPUS_FRAME: [u8; 3] = [0xF8, 0xFF, 0xFE];
 
 /// Planar stereo f32 PCM buffer (`[left, right]`), normalized to `[-1.0, 1.0]`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PcmBuffer {
     pub channels: [Vec<f32>; CHANNELS],
 }
