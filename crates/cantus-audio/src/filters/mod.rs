@@ -13,10 +13,10 @@ use crate::format::PcmBuffer;
 use cantus_protocol::Filters;
 use std::collections::HashMap;
 
-/// Converts a finite non-negative sample position below `modulus` to its
-/// truncated index without a lossy float-to-integer cast.
-pub(crate) fn floor_index(value: f32, modulus: usize) -> usize {
-    if modulus == 0 || value <= 0.0 {
+/// Converts a finite positive sample position to its truncated whole index
+/// without a lossy float-to-integer cast.
+pub(crate) fn floor_whole(value: f32) -> u32 {
+    if value <= 0.0 {
         return 0;
     }
     let bits = value.to_bits();
@@ -29,13 +29,21 @@ pub(crate) fn floor_index(value: f32, modulus: usize) -> usize {
     }
     let mantissa = (bits & 0x007f_ffff) | 0x0080_0000;
     let shift = 150_i32 - i32::try_from(exponent).unwrap_or(150);
-    let whole = if shift <= 0 {
+    if shift <= 0 {
         u32::MAX
     } else {
         let shift = u32::try_from(shift).unwrap_or(23).min(23);
         mantissa >> shift
-    };
-    usize::try_from(whole).unwrap_or(usize::MAX) % modulus
+    }
+}
+
+/// Converts a finite non-negative sample position below `modulus` to its
+/// truncated index without a lossy float-to-integer cast.
+pub(crate) fn floor_index(value: f32, modulus: usize) -> usize {
+    if modulus == 0 {
+        return 0;
+    }
+    usize::try_from(floor_whole(value)).unwrap_or(usize::MAX) % modulus
 }
 
 use std::sync::Arc;

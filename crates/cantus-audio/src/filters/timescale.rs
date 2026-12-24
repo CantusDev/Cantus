@@ -1,3 +1,4 @@
+use crate::filters::floor_whole;
 use cantus_protocol::Timescale;
 
 /// Streaming cubic resampler for `speed`, `pitch`, and `rate`.
@@ -9,10 +10,9 @@ use cantus_protocol::Timescale;
 /// duration instead of wrapping the read position inside each 20 ms frame.
 #[derive(Debug, Clone)]
 pub struct TimescaleFilter {
-    step: f64,
+    step: f32,
     buffers: [Vec<f32>; 2],
-    buffer_start: i64,
-    position: f64,
+    position: f32,
 }
 
 impl TimescaleFilter {
@@ -21,11 +21,14 @@ impl TimescaleFilter {
         let speed = sanitize(cfg.speed);
         let pitch = sanitize(cfg.pitch);
         let rate = sanitize(cfg.rate);
-        let step = (speed * pitch * rate).clamp(0.1, 10.0);
+        let step = (speed * pitch * rate)
+            .to_string()
+            .parse::<f32>()
+            .unwrap_or(1.0)
+            .clamp(0.1, 10.0);
         Self {
             step,
             buffers: [Vec::new(), Vec::new()],
-            buffer_start: 0,
             position: 0.0,
         }
     }
@@ -56,7 +59,6 @@ impl TimescaleFilter {
     pub fn reset(&mut self) {
         self.buffers[0].clear();
         self.buffers[1].clear();
-        self.buffer_start = 0;
         self.position = 0.0;
     }
 
@@ -64,30 +66,43 @@ impl TimescaleFilter {
         if self.buffers[0].is_empty() {
             return;
         }
-        let end = self.buffer_start + i64::try_from(self.buffers[0].len()).unwrap_or(i64::MAX);
+        let len = self.buffers[0].len();
+        let len_f32 = f32::from(u16::try_from(len).unwrap_or(u16::MAX));
         loop {
             let center_f = self.position.floor();
             if !center_f.is_finite() || center_f < 0.0 {
                 break;
             }
-            let center = floor_to_i64(center_f);
+            let center = usize::try_from(floor_whole(self.position)).unwrap_or(usize::MAX);
             let finished = if flush {
-                self.position >= to_f64(end)
+                self.position >= len_f32
             } else {
-                center.saturating_add(2) >= end
+                center.saturating_add(2) >= len
             };
             if finished {
                 break;
             }
-            let frac = to_f32(self.position - center_f);
-            let y0_l = sample(&self.buffers[0], self.buffer_start, end, center - 1);
-            let y1_l = sample(&self.buffers[0], self.buffer_start, end, center);
-            let y2_l = sample(&self.buffers[0], self.buffer_start, end, center + 1);
-            let y3_l = sample(&self.buffers[0], self.buffer_start, end, center + 2);
-            let y0_r = sample(&self.buffers[1], self.buffer_start, end, center - 1);
-            let y1_r = sample(&self.buffers[1], self.buffer_start, end, center);
-            let y2_r = sample(&self.buffers[1], self.buffer_start, end, center + 1);
-            let y3_r = sample(&self.buffers[1], self.buffer_start, end, center + 2);
+            let frac = self.position - center_f;
+            let y0_l = center
+                .checked_sub(1)
+                .map_or(0.0, |i| sample(&self.buffers[0], i));
+            let y1_l = sample(&self.buffers[0], center);
+            let y2_l = center
+                .checked_add(1)
+                .map_or(0.0, |i| sample(&self.buffers[0], i));
+            let y3_l = center
+                .checked_add(2)
+                .map_or(0.0, |i| sample(&self.buffers[0], i));
+            let y0_r = center
+                .checked_sub(1)
+                .map_or(0.0, |i| sample(&self.buffers[1], i));
+            let y1_r = sample(&self.buffers[1], center);
+            let y2_r = center
+                .checked_add(1)
+                .map_or(0.0, |i| sample(&self.buffers[1], i));
+            let y3_r = center
+                .checked_add(2)
+                .map_or(0.0, |i| sample(&self.buffers[1], i));
             out_left.push(cubic(y0_l, y1_l, y2_l, y3_l, frac));
             out_right.push(cubic(y0_r, y1_r, y2_r, y3_r, frac));
             self.position += self.step;
@@ -96,23 +111,18 @@ impl TimescaleFilter {
     }
 
     fn compact(&mut self) {
-        let next_center = self.position.floor();
-        if !next_center.is_finite() || next_center <= 0.0 {
+        let next_center = usize::try_from(floor_whole(self.position)).unwrap_or(usize::MAX);
+        let keep_from = next_center.saturating_sub(1);
+        if keep_from == 0 {
             return;
         }
-        let keep_from = floor_to_i64(next_center).saturating_sub(1).max(0);
-        if keep_from <= self.buffer_start {
-            return;
-        }
-        let drop = usize::try_from(keep_from - self.buffer_start)
-            .unwrap_or(usize::MAX)
-            .min(self.buffers[0].len());
+        let drop = keep_from.min(self.buffers[0].len());
         if drop == 0 {
             return;
         }
         self.buffers[0].drain(..drop);
         self.buffers[1].drain(..drop);
-        self.buffer_start += i64::try_from(drop).unwrap_or(i64::MAX);
+        self.position -= f32::from(u16::try_from(drop).unwrap_or(u16::MAX));
     }
 }
 
@@ -124,12 +134,8 @@ const fn sanitize(value: f64) -> f64 {
     }
 }
 
-fn sample(samples: &[f32], start: i64, end: i64, index: i64) -> f32 {
-    if index < start || index >= end {
-        return 0.0;
-    }
-    let offset = usize::try_from(index - start).unwrap_or(usize::MAX);
-    samples.get(offset).copied().unwrap_or(0.0)
+fn sample(samples: &[f32], index: usize) -> f32 {
+    samples.get(index).copied().unwrap_or(0.0)
 }
 
 fn cubic(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
@@ -138,19 +144,4 @@ fn cubic(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
     let c2 = (-0.5f32).mul_add(y3, (-2.5f32).mul_add(y1, 2.0f32.mul_add(y2, y0)));
     let c3 = 1.5f32.mul_add(y1 - y2, 0.5 * (y3 - y0));
     c3.mul_add(t, c2).mul_add(t, c1).mul_add(t, c0)
-}
-
-#[allow(clippy::cast_possible_truncation)]
-const fn floor_to_i64(value: f64) -> i64 {
-    value.floor() as i64
-}
-
-#[allow(clippy::cast_precision_loss)]
-const fn to_f64(value: i64) -> f64 {
-    value as f64
-}
-
-#[allow(clippy::cast_possible_truncation)]
-const fn to_f32(value: f64) -> f32 {
-    value as f32
 }
