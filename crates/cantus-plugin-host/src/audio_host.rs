@@ -983,9 +983,9 @@ fn process_pcm(
 }
 
 fn append_interleaved(pcm: &PcmBuffer, format: PcmFormat, out: &mut Vec<u8>) {
-    for index in 0..pcm.len() {
-        for channel in 0..CHANNELS {
-            let sample = pcm.channels[channel][index];
+    let [left, right] = &pcm.channels;
+    for (&left, &right) in left.iter().zip(right.iter()) {
+        for sample in [left, right] {
             let sample = if sample.is_finite() { sample } else { 0.0 };
             match format {
                 PcmFormat::S16Le => out.extend_from_slice(&sample_to_i16(sample).to_le_bytes()),
