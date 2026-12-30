@@ -752,6 +752,14 @@ async fn read_line_capped<R: AsyncBufRead + Unpin>(
     }
 }
 
+fn truncated_stdout_message(limit: usize, read: usize, buf: &[u8]) -> String {
+    let preview = String::from_utf8_lossy(&buf[..buf.len().min(160)]);
+    format!(
+        "plugin stdout line exceeded {limit} bytes ({read} bytes total, {} kept): {preview}",
+        buf.len()
+    )
+}
+
 fn spawn_stdout_reader(
     mut reader: BufReader<ChildStdout>,
     shared: Arc<ConnectionShared>,
@@ -767,19 +775,13 @@ fn spawn_stdout_reader(
                     if buf.last() == Some(&b'\r') {
                         buf.pop();
                     }
-                    if buf.is_empty() && !truncated {
-                        continue;
+                    if truncated {
+                        log.lock()
+                            .stdout_line(&truncated_stdout_message(limit, read, &buf));
+                    } else if !buf.is_empty() {
+                        let text = String::from_utf8_lossy(&buf);
+                        handle_stdout_line(&text, &shared, &log);
                     }
-                    let text = String::from_utf8_lossy(&buf);
-                    let line = if truncated {
-                        format!(
-                            "{text} [truncated {} bytes]",
-                            read.saturating_sub(buf.len())
-                        )
-                    } else {
-                        text.into_owned()
-                    };
-                    handle_stdout_line(&line, &shared, &log);
                 }
                 Err(error) => {
                     log.lock()
@@ -2062,5 +2064,14 @@ mod tests {
         assert_eq!(read, 100_000);
         assert!(truncated);
         assert_eq!(buf.len(), 1024);
+    }
+
+    #[test]
+    fn truncated_stdout_summary_is_bounded() {
+        let data = vec![b'x'; 1024];
+        let message = truncated_stdout_message(1024, 100_000, &data);
+        assert!(message.contains("exceeded 1024 bytes"));
+        assert!(message.contains("100000 bytes total"));
+        assert!(message.len() < 512);
     }
 }

@@ -1,5 +1,6 @@
 use parking_lot::Mutex;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_LOGGED_MESSAGE_BYTES: usize = 8 * 1024;
 const MAX_RAW_LOG_BYTES: u64 = 32 * 1024 * 1024;
 const TAIL_LINES: usize = 200;
 
@@ -222,6 +224,7 @@ impl PluginLogSink {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
+        let message = bounded_message(message);
         if let Some(raw) = self.raw.as_mut() {
             let _ = writeln!(raw, "{stamp} [{stream}] [{}] {message}", level.as_str());
             let _ = raw.flush();
@@ -234,8 +237,23 @@ impl PluginLogSink {
             tail.push_back(format!("[{}] {message}", level.as_str()));
             drop(tail);
         }
-        forward(&self.plugin, self.pid, level, message);
+        forward(&self.plugin, self.pid, level, message.as_ref());
     }
+}
+
+fn bounded_message(message: &str) -> Cow<'_, str> {
+    if message.len() <= MAX_LOGGED_MESSAGE_BYTES {
+        return Cow::Borrowed(message);
+    }
+    let mut end = MAX_LOGGED_MESSAGE_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!(
+        "{} [truncated {} bytes]",
+        &message[..end],
+        message.len() - end
+    ))
 }
 
 fn forward(plugin: &str, pid: u32, level: PluginLevel, message: &str) {
@@ -334,5 +352,18 @@ mod tests {
     fn sanitizes_plugin_names() {
         assert_eq!(sanitize_name("cantus-yt"), "cantus-yt");
         assert_eq!(sanitize_name("../evil name"), ".._evil_name");
+    }
+
+    #[test]
+    fn bounds_logged_message_size() {
+        let short = "ok";
+        assert!(matches!(bounded_message(short), Cow::Borrowed(_)));
+
+        let long = "é".repeat((MAX_LOGGED_MESSAGE_BYTES / 2) + 1);
+        let bounded = bounded_message(&long);
+        assert!(bounded.len() <= MAX_LOGGED_MESSAGE_BYTES + 64);
+        assert!(bounded.is_char_boundary(bounded.len()));
+        assert!(bounded.contains(" [truncated "));
+        assert!(bounded.ends_with(" bytes]"));
     }
 }
