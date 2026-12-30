@@ -1,3 +1,4 @@
+mod audio_host;
 pub mod dsp_loader;
 pub mod host;
 pub mod host_bridge;

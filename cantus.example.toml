@@ -104,6 +104,9 @@ connectTimeoutMs = 10000
 # Plugins always log with real levels; these keys only filter them.
 
 [logging]
+# Daily files in `logs/` are pruned to this many days (current file included).
+# Matches Lavalink's default `max-history`; set to 0 to keep every daily file.
+retentionDays = 30
 # Default level for the `cantus::plugin` target.
 pluginLevel = "trace"
 
@@ -156,9 +159,12 @@ endpoint = "/metrics"
 # allowCallers = ["*"] # default: every plugin
 # maxRequestBytes = 8388608 # default: 8 MiB
 
-# Restrict which hosts a source plugin may ask the node to fetch.
-# `*.example.com` matches subdomains only; deny wins over allow.
+# Per-plugin host policy. Deny entries win over allow entries.
+# Host functions: patterns are exact names or a trailing `*` prefix.
+# Stream hosts: `*.example.com` matches subdomains only; HTTP(S) only.
 # [plugins.cantus-yt.host]
+# allowHostFunctions = ["sources.*", "audio.*"]
+# denyHostFunctions = ["players.destroy"]
 # allowStreamHosts = ["*"]
 # denyStreamHosts = ["localhost", "*.internal"]
 

@@ -446,7 +446,13 @@ fn log_startup_banner(plugin_host: &PluginHost, sources: &SourceManagerRegistry)
 }
 
 fn init_tracing(cfg: &config::AppConfig) -> tracing_appender::non_blocking::WorkerGuard {
-    let file_appender = tracing_appender::rolling::daily("logs", "cantus.log");
+    let retention_days = usize::try_from(cfg.logging.retention_days).unwrap_or(usize::MAX);
+    let file_appender = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("cantus.log")
+        .max_log_files(retention_days)
+        .build("logs")
+        .expect("initializing rolling file appender failed");
     let (file_writer, log_guard) = tracing_appender::non_blocking(file_appender);
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| cfg.log_filter().into());
@@ -511,6 +517,11 @@ async fn async_main() {
         PluginHost::load_directory_with_config(Path::new("plugins"), &mut sources, &cfg.plugins)
             .await
             .unwrap_or_default();
+    plugin_host
+        .host_bridge
+        .set_http_client(cfg.http_source_client());
+    let dsp_factories = Arc::new(plugin_host.dsp_factories.clone());
+    plugin_host.host_bridge.set_dsp_factories(dsp_factories);
     if !plugin_host.plugin_infos.is_empty() {
         let names: Vec<&str> = plugin_host
             .plugin_infos

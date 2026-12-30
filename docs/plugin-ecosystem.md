@@ -38,10 +38,13 @@ routes. Buffered routes use `handle_http`; routes marked `streaming` use
 `handle_http_stream`, which returns a response head and then emits body chunks
 until `http_stream_end` or `http_stream_error` (currently IPC plugins only).
 Small plugins can delegate work back to the node with `host_call` functions:
-source lookups (`sources.*`), session inspection and updates (`sessions.*`),
-and player inspection, updates, and destruction (`players.*`). Host function
-access can be restricted per plugin with `allowHostFunctions` and
-`denyHostFunctions` under `[plugins.<name>.host]`; deny wins.
+source lookups and byte reads (`sources.*`), PCM decoding, processing, seeking,
+and Opus encoding through stateful `audio.*` sessions, session inspection and
+updates (`sessions.*`), and player inspection, updates, and destruction
+(`players.*`). Host function access can be restricted per plugin with
+`allowHostFunctions` and `denyHostFunctions` under `[plugins.<name>.host]`;
+deny wins. Audio filters use Cantus' full filter chain, including DSP plugin
+filters loaded by the host.
 
 Services are out-of-process too. A plugin declares `roles: ["service"]` in its
 handshake and is registered by name; other plugins call it through the host
@@ -51,8 +54,9 @@ cannot call other services, so the broker depth stays at one.
 
 The same policy table gates stream egress. `allowStreamHosts` and
 `denyStreamHosts` are enforced before the node fetches a URL returned by
-`open_stream`, so a plugin cannot turn the node into an SSRF proxy for
-arbitrary hosts. Deny entries win, and only HTTP(S) URLs are accepted.
+`open_stream` / `open_stream_bytes` or opened by `audio.open`, so a plugin
+cannot turn the node into an SSRF proxy for arbitrary hosts. Deny entries win,
+and only HTTP(S) URLs are accepted.
 
 ## If JVM support is ever revisited
 

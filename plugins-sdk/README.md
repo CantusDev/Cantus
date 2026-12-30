@@ -101,6 +101,15 @@ Available functions:
 - **`sources.load_search`** — `{ "query": "...", "types": ["track", "playlist"] }` returns a `SearchResult` or `null`.
 - **`sources.load_lyrics`** — `{ "track": "<encoded track>", "skipTrackSource": false }` returns `Lyrics` or `null`.
 - **`sources.open_stream`** — `{ "track": "<encoded track>" }` returns `{ "url", "headers", "hintExt" }` for URL-backed streams. Non-URL streams return `unsupported`.
+- **`sources.open_stream_bytes`** — `{ "track": "<encoded track>", "maxBytes"?: int }` reads a non-URL source into `{ "bytesBase64", "byteLength", "hintExt", "url", "headers" }`. `maxBytes` defaults to 4 MiB and is capped at 8 MiB.
+- **`audio.open`** — opens a plugin-owned decode session from exactly one of `track`, `url`, or `bytesBase64` (plus optional `hintExt`, `headers`, `startMs`, `endMs`, and `filters`). Returns `{ "id", "sampleRate", "channels", "frameSamples", "frameDurationMs", "seekable", "positionMs", "endMs", "durationMs", "hintExt" }`. Output is normalized to 48 kHz stereo with 20 ms frames. Starting a non-seekable stream after 0 ms returns `invalid_request`.
+- **`audio.read`** — `{ "id", "frames"?: 1-50, "format"?: "s16le"|"f32le"|"opus", "quality"?: 0-10 }` returns `{ "format", "frames", "sampleRate", "channels", "frameSamples", "frameDurationMs", "positionMs", "nextPositionMs", "eof", "data"|"packets", "bytes" }`. PCM `data` and Opus `packets` are base64; `s16le`/`f32le` return interleaved stereo bytes and may end with a shorter partial block.
+- **`audio.seek`** — `{ "id", "positionMs" }` seeks a seekable session and returns `{ "positionMs" }`.
+- **`audio.update`** — `{ "id", "filters"?, "endMs"?: int|null }` replaces the filter chain when `filters` is present and updates or clears (`null`) the end limit, returning `{ "id", "positionMs", "endMs" }`.
+- **`audio.close`** — `{ "id" }` releases a session and returns `{ "closed": bool }`.
+- **`audio.list`** — `{}` returns the caller's active sessions with `id`, `seekable`, `positionMs`, `endMs`, and `durationMs`.
+- **`audio.process`** — stateless PCM processing: `{ "pcmBase64", "format"?: "s16le"|"f32le", "outputFormat"?, "filters"?, "flush"? }` returns base64 PCM plus `bytes` and `frames`. Input is capped at 1 MiB and output at 8 MiB.
+- **`audio.encode_opus`** — `{ "pcmBase64", "format"?: "s16le"|"f32le", "quality"?: 0-10 }` encodes whole 20 ms stereo frames and returns base64 Opus `packets`.
 - **`sessions.list`** — `{}` returns an array of sessions with `sessionId`, `resuming`, `timeout`, and `players` (guild id list).
 - **`sessions.get`** — `{ "sessionId": "..." }` returns one session summary, or `not_found`.
 - **`sessions.update`** — `{ "sessionId": "...", "resuming"?: bool, "timeout"?: int }` applies session updates and returns `{ "resuming", "timeout" }`.
@@ -109,13 +118,15 @@ Available functions:
 - **`players.update`** — `{ "sessionId": "...", "guildId": "...", "noReplace"?: bool, "body": PlayerUpdate }` creates or updates a player using the same fields and validation as `PATCH /v4/sessions/{session}/players/{guild}`, then returns the updated `Player`. Track changes decode and start playback asynchronously.
 - **`players.destroy`** — `{ "sessionId": "...", "guildId": "..." }` disconnects and removes the player, returning `{ "destroyed": bool }`.
 
+Audio sessions are owned by the calling plugin, capped at 16 concurrent sessions per plugin, expire after 300 seconds idle, and are released when the plugin restarts. `filters` uses the same `Filters` object as the player API, including equalizer/karaoke/timescale/vibrato/etc. and host-registered DSP plugin filters. Opening from `url` uses the host HTTP client and honors the stream egress policy below; `track` resolution excludes the caller's own source and also validates any returned URL.
+
 Host call failures use `{ "code", "message" }` with `invalid_request`, `forbidden`, `not_found`, `unknown_method`, `source_error`, `unsupported`, `unavailable`, or `internal`. Host calls are independent of the service broker and are available to every plugin runtime. WASM guests use the equivalent `env.host_call(ptr, len)` import with `{ "function", "params", "timeoutMs"? }`; it returns `{ "result": ... }` or `{ "error": { "code", "message" } }`.
 
 A plugin's host function access can be restricted in `cantus.toml`. Patterns match exact names or a trailing `*` prefix, and `denyHostFunctions` always wins:
 
 ```toml
 [plugins.my-plugin.host]
-allowHostFunctions = ["sources.*", "players.get", "players.update"]
+allowHostFunctions = ["sources.*", "audio.*", "players.get", "players.update"]
 denyHostFunctions = ["players.destroy"]
 ```
 
@@ -141,7 +152,7 @@ maxRequestBytes = 8388608     # default: 8 MiB
 
 ### Stream egress policy
 
-The node fetches URLs returned by `open_stream`. A plugin can be limited to an explicit host set; deny entries win and the policy is checked before any request is made:
+The node fetches URLs returned by `open_stream` and `open_stream_bytes`, and URLs supplied to `audio.open` directly or returned while resolving an audio `track`. A plugin can be limited to an explicit host set; deny entries win and the policy is checked before any request is made:
 
 ```toml
 [plugins.cantus-yt.host]

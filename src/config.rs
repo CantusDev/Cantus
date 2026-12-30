@@ -487,7 +487,7 @@ const CONFIG_SCHEMA: &[SchemaEntry] = &[
     },
     SchemaEntry {
         table: "logging",
-        keys: &["level", "pluginLevel"],
+        keys: &["level", "pluginLevel", "retentionDays"],
     },
     SchemaEntry {
         table: "logging.level",
@@ -714,12 +714,24 @@ impl Default for RateLimitConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LoggingConfig {
     pub level: HashMap<String, String>,
     #[serde(rename = "pluginLevel")]
     pub plugin_level: Option<String>,
+    #[serde(rename = "retentionDays")]
+    pub retention_days: u32,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: HashMap::new(),
+            plugin_level: None,
+            retention_days: 30,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -890,7 +902,19 @@ mod tests {
         assert!(!cfg.lavalink.server.sources.get("local").copied().unwrap());
         assert_eq!(cfg.timeouts.connect_timeout_ms, Some(10_000));
         assert_eq!(cfg.logging.plugin_level.as_deref(), Some("trace"));
+        assert_eq!(cfg.logging.retention_days, 30);
         assert!(!cfg.metrics.prometheus.enabled);
+    }
+
+    #[test]
+    fn log_retention_defaults_and_parses() {
+        assert_eq!(AppConfig::default().logging.retention_days, 30);
+
+        let cfg: AppConfig = toml::from_str("[logging]\nretentionDays = 7\n").unwrap();
+        assert_eq!(cfg.logging.retention_days, 7);
+
+        let cfg: AppConfig = toml::from_str("[logging]\nretentionDays = 0\n").unwrap();
+        assert_eq!(cfg.logging.retention_days, 0);
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {

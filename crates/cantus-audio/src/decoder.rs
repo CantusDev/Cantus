@@ -10,7 +10,7 @@ use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
@@ -51,6 +51,7 @@ pub struct SymphoniaDecoder {
     pending_right: Vec<f32>,
     eof: bool,
     seekable: bool,
+    duration_ms: Option<u64>,
     rates_logged: bool,
     mode: DecodeMode,
 }
@@ -131,6 +132,25 @@ fn split_channels(samples: &[f32], channels: usize, left: &mut Vec<f32>, right: 
     }
 }
 
+fn track_duration_ms(track: &Track, sample_rate: u32) -> Option<u64> {
+    if let (Some(duration), Some(time_base)) = (track.duration, track.time_base) {
+        let time = time_base.calc_duration(duration)?;
+        let millis = time.as_millis();
+        if millis > 0 {
+            return u64::try_from(millis).ok();
+        }
+    }
+    if let Some(frames) = track.num_frames
+        && sample_rate > 0
+    {
+        let millis = frames.saturating_mul(1000) / u64::from(sample_rate);
+        if millis > 0 {
+            return Some(millis);
+        }
+    }
+    None
+}
+
 impl SymphoniaDecoder {
     /// Opens and probes a media stream for audio decoding.
     ///
@@ -173,6 +193,7 @@ impl SymphoniaDecoder {
         let decoder =
             codec_registry().make_audio_decoder(audio_params, &AudioDecoderOptions::default())?;
         let mode = decode_mode(audio_params);
+        let duration_ms = track_duration_ms(track, source_sample_rate);
 
         Ok(Self {
             format,
@@ -189,9 +210,15 @@ impl SymphoniaDecoder {
             pending_right: Vec::with_capacity(FRAME_SAMPLES * 4),
             eof: false,
             seekable,
+            duration_ms,
             rates_logged: false,
             mode,
         })
+    }
+
+    #[must_use]
+    pub const fn is_seekable(&self) -> bool {
+        self.seekable
     }
 
     /// Seeks the stream to `position_ms`.
@@ -416,11 +443,11 @@ impl SymphoniaDecoder {
         }
     }
 
-    /// Reads and decodes the next 20ms PCM frame.
-    ///
-    /// # Errors
-    /// Returns an error when probing/decoding fails or resampling cannot be initialized.
-    pub fn read_frame(&mut self, out: &mut PcmBuffer) -> Result<bool, AudioDecodeError> {
+    fn read_frame_inner(
+        &mut self,
+        out: &mut PcmBuffer,
+        pad: bool,
+    ) -> Result<usize, AudioDecodeError> {
         out.clear();
         while self.pending_left.len() < FRAME_SAMPLES && !self.eof {
             if !self.decode_next_packet()? {
@@ -429,17 +456,35 @@ impl SymphoniaDecoder {
         }
 
         if self.pending_left.is_empty() {
-            return Ok(false);
+            return Ok(0);
         }
 
         let take = self.pending_left.len().min(FRAME_SAMPLES);
         out.channels[0].extend(self.pending_left.drain(..take));
         out.channels[1].extend(self.pending_right.drain(..take));
-        if take < FRAME_SAMPLES {
+        if pad && take < FRAME_SAMPLES {
             out.channels[0].resize(FRAME_SAMPLES, 0.0);
             out.channels[1].resize(FRAME_SAMPLES, 0.0);
         }
-        Ok(true)
+        Ok(take)
+    }
+
+    /// Reads and decodes the next 20ms PCM frame, padding the final partial
+    /// frame with silence so every frame is [`FRAME_SAMPLES`] long.
+    ///
+    /// # Errors
+    /// Returns an error when probing/decoding fails or resampling cannot be initialized.
+    pub fn read_frame(&mut self, out: &mut PcmBuffer) -> Result<bool, AudioDecodeError> {
+        Ok(self.read_frame_inner(out, true)? > 0)
+    }
+
+    /// Reads and decodes up to the next 20ms PCM frame without padding a
+    /// partial final frame.
+    ///
+    /// # Errors
+    /// Returns an error when probing/decoding fails or resampling cannot be initialized.
+    pub fn read_frame_exact(&mut self, out: &mut PcmBuffer) -> Result<usize, AudioDecodeError> {
+        self.read_frame_inner(out, false)
     }
 
     /// Reads the next frame, passing raw 20ms Opus packets through while
@@ -477,6 +522,20 @@ impl SymphoniaDecoder {
 }
 
 impl AnyDecoder {
+    #[must_use]
+    pub const fn is_seekable(&self) -> bool {
+        match self {
+            Self::Symphonia(d) => d.is_seekable(),
+        }
+    }
+
+    #[must_use]
+    pub const fn duration_ms(&self) -> Option<u64> {
+        match self {
+            Self::Symphonia(d) => d.duration_ms,
+        }
+    }
+
     /// Seeks the active decoder to a position in milliseconds.
     ///
     /// # Errors
@@ -494,6 +553,17 @@ impl AnyDecoder {
     pub fn read_frame(&mut self, out: &mut PcmBuffer) -> Result<bool, AudioDecodeError> {
         match self {
             Self::Symphonia(d) => d.read_frame(out),
+        }
+    }
+
+    /// Reads and decodes up to the next 20ms PCM frame without padding a
+    /// partial final frame. Returns the number of samples per channel.
+    ///
+    /// # Errors
+    /// Returns an error when decoding fails.
+    pub fn read_frame_exact(&mut self, out: &mut PcmBuffer) -> Result<usize, AudioDecodeError> {
+        match self {
+            Self::Symphonia(d) => d.read_frame_exact(out),
         }
     }
 
@@ -562,9 +632,15 @@ pub fn open_decoder(
         let Some(audio_params) = track.codec_params.as_ref().and_then(|p| p.audio()) else {
             continue;
         };
+        let source_sample_rate = audio_params.sample_rate.unwrap_or(SAMPLE_RATE);
         match codec_registry().make_audio_decoder(audio_params, &AudioDecoderOptions::default()) {
             Ok(decoder) => {
-                chosen = Some((track.id, audio_params.clone(), decoder));
+                chosen = Some((
+                    track.id,
+                    audio_params.clone(),
+                    decoder,
+                    track_duration_ms(track, source_sample_rate),
+                ));
                 break;
             }
             Err(e) => {
@@ -573,7 +649,7 @@ pub fn open_decoder(
             }
         }
     }
-    let Some((track_id, audio_params, decoder)) = chosen else {
+    let Some((track_id, audio_params, decoder, duration_ms)) = chosen else {
         return Err(last_err.unwrap_or(AudioDecodeError::NoAudioTrack));
     };
     let source_sample_rate = audio_params.sample_rate.unwrap_or(SAMPLE_RATE);
@@ -598,6 +674,7 @@ pub fn open_decoder(
         pending_right: Vec::with_capacity(FRAME_SAMPLES * 4),
         eof: false,
         seekable,
+        duration_ms,
         rates_logged: false,
         mode,
     };

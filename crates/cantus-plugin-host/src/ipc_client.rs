@@ -1206,6 +1206,7 @@ impl IpcPluginHandle {
         if self.health.lock().quarantined {
             return Err(PluginHostError::Unavailable("plugin is quarantined".into()));
         }
+        self.host.release_plugin(&self.name);
         self.health.lock().state = "restarting";
         let config = self.config.lock().clone();
         let (connection, handshake) = connect(

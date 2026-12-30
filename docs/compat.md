@@ -169,12 +169,15 @@ Caller access is configured per provider with `allowCallers` (default `["*"]`)
 and `maxRequestBytes` (default 8 MiB) under `[plugins.<name>.host]`. The same
 table controls stream egress: `allowStreamHosts` (default `["*"]`) and
 `denyStreamHosts` (deny wins) are checked before the node fetches an
-`open_stream` URL, and non-HTTP(S) URLs are rejected. Plugins can call host
-functions through a `host_call` notification: `sources.load_item`,
-`sources.load_search`, `sources.load_lyrics`, `sources.open_stream`,
-`sessions.list`, `sessions.get`, `sessions.update`, `players.list`,
-`players.get`, `players.update`, and `players.destroy`. Host access is gated by
-`allowHostFunctions` / `denyHostFunctions` (default `["*"]`, deny wins).
+`open_stream`/`open_stream_bytes` URL or an `audio.open` URL, and non-HTTP(S)
+URLs are rejected. Plugins can call host functions through a `host_call`
+notification: `sources.load_item`, `sources.load_search`, `sources.load_lyrics`,
+`sources.open_stream`, `sources.open_stream_bytes`, `audio.open`, `audio.read`,
+`audio.seek`, `audio.update`, `audio.close`, `audio.list`, `audio.process`,
+`audio.encode_opus`, `sessions.list`, `sessions.get`, `sessions.update`,
+`players.list`, `players.get`, `players.update`, and `players.destroy`. Host
+access is gated by `allowHostFunctions` / `denyHostFunctions` (default `["*"]`,
+deny wins).
 Plugins can mount authenticated root endpoints declared in handshake `routes`
 without editing core; buffered routes use `handle_http` and routes with
 `"streaming": true` use `handle_http_stream` with `http_stream_chunk`,
