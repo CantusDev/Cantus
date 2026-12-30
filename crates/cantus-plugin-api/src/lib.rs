@@ -137,7 +137,7 @@ mod tests {
         }))
         .unwrap();
         assert!(request.params.is_empty());
-        assert!(request.stream_id.is_empty());
+        assert_eq!(request.stream_id, "");
     }
 
     #[test]

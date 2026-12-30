@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[cfg(target_os = "linux")]
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -161,7 +161,7 @@ impl SampleMetrics<'_> {
     fn log_summary(&self) {
         let threads = format_thread_usage(self.usage);
         let children = format_process_usage(self.child_usage);
-        info!(
+        debug!(
             process_cpu_percent = self.process_percent,
             children_cpu_percent = self.children_percent,
             unlisted_cpu_percent = self.unlisted_percent,

@@ -583,6 +583,7 @@ struct VoiceSessionState {
     reconnect_attempts: u32,
 }
 
+#[derive(Debug)]
 enum ConnectionEnd {
     Shutdown,
     ConnectFailed(String),
@@ -961,6 +962,20 @@ const fn should_reconnect_after_close(st: &VoiceSessionState, code: u16) -> bool
     st.resumable && is_resumable_close_code(code)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    Reconnect,
+    EmitClosed,
+}
+
+const fn close_action(st: &VoiceSessionState, code: u16) -> CloseAction {
+    if should_reconnect_after_close(st, code) && st.reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
+        CloseAction::Reconnect
+    } else {
+        CloseAction::EmitClosed
+    }
+}
+
 fn emit_websocket_closed(config: &VoiceSessionConfig, code: u16, reason: String, by_remote: bool) {
     let _ = config.events_tx.send(VoiceEvent::WebSocketClosed {
         session_id: config.session_id.clone(),
@@ -1039,27 +1054,29 @@ async fn run_voice_session(config: VoiceSessionConfig) {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let should_reconnect = should_reconnect_after_close(&st, code);
-                if should_reconnect && st.reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
-                    st.reconnect_attempts = st.reconnect_attempts.saturating_add(1);
-                    debug!(
-                        guild_id = %config.guild_id,
-                        code,
-                        attempt = st.reconnect_attempts,
-                        "reconnecting voice websocket after close"
-                    );
-                    continue;
+                match close_action(&st, code) {
+                    CloseAction::Reconnect => {
+                        st.reconnect_attempts = st.reconnect_attempts.saturating_add(1);
+                        debug!(
+                            guild_id = %config.guild_id,
+                            code,
+                            attempt = st.reconnect_attempts,
+                            "reconnecting voice websocket after close"
+                        );
+                    }
+                    CloseAction::EmitClosed => {
+                        if should_reconnect_after_close(&st, code) {
+                            warn!(
+                                guild_id = %config.guild_id,
+                                code,
+                                attempts = st.reconnect_attempts,
+                                "voice websocket reconnect attempts exhausted"
+                            );
+                        }
+                        emit_websocket_closed(&config, code, reason, by_remote);
+                        break;
+                    }
                 }
-                if should_reconnect {
-                    warn!(
-                        guild_id = %config.guild_id,
-                        code,
-                        attempts = st.reconnect_attempts,
-                        "voice websocket reconnect attempts exhausted"
-                    );
-                }
-                emit_websocket_closed(&config, code, reason, by_remote);
-                break;
             }
         }
     }
@@ -1090,6 +1107,30 @@ mod tests {
     use std::time::Duration;
     use tokio_tungstenite::tungstenite::Error as WsError;
     use tokio_tungstenite::tungstenite::error::ProtocolError;
+
+    fn test_session_state(resumable: bool, reconnect_attempts: u32) -> super::VoiceSessionState {
+        super::VoiceSessionState {
+            heartbeat_interval_ms: None,
+            last_heartbeat_sent: None,
+            last_seq: -1,
+            negotiated_mode: None,
+            ready_ssrc: 0,
+            udp_socket: None,
+            sender_handle: None,
+            hb_timer: tokio::time::interval(Duration::from_secs(30)),
+            resumable,
+            reconnect_attempts,
+        }
+    }
+
+    fn test_voice_state() -> cantus_protocol::VoiceState {
+        cantus_protocol::VoiceState {
+            token: "token".into(),
+            endpoint: "voice.example.com".into(),
+            session_id: "voice-session".into(),
+            channel_id: Some("42".into()),
+        }
+    }
 
     #[test]
     fn voice_ws_url_preserves_endpoint_path() {
@@ -1213,6 +1254,156 @@ mod tests {
     #[test]
     fn udp_endpoints_rejects_hostname() {
         assert!(udp_endpoints("voice.example.com", 50000).is_err());
+    }
+
+    #[tokio::test]
+    async fn close_policy_reconnects_only_resumable_transient_codes() {
+        use super::{
+            CloseAction, MAX_RECONNECT_ATTEMPTS, close_action, should_reconnect_after_close,
+        };
+
+        let resumable = test_session_state(true, 0);
+        for code in [1006, 4015] {
+            assert!(should_reconnect_after_close(&resumable, code), "{code}");
+            assert_eq!(
+                close_action(&resumable, code),
+                CloseAction::Reconnect,
+                "{code}"
+            );
+        }
+        for code in [1000, 1001, 4004, 4006, 4014, 4022] {
+            assert!(!should_reconnect_after_close(&resumable, code), "{code}");
+            assert_eq!(
+                close_action(&resumable, code),
+                CloseAction::EmitClosed,
+                "{code}"
+            );
+        }
+
+        let not_resumable = test_session_state(false, 0);
+        for code in [1006, 4015] {
+            assert_eq!(
+                close_action(&not_resumable, code),
+                CloseAction::EmitClosed,
+                "{code}"
+            );
+        }
+
+        let last_attempt = test_session_state(true, MAX_RECONNECT_ATTEMPTS - 1);
+        assert_eq!(close_action(&last_attempt, 4015), CloseAction::Reconnect);
+        let exhausted = test_session_state(true, MAX_RECONNECT_ATTEMPTS);
+        for code in [1006, 4015] {
+            assert_eq!(
+                close_action(&exhausted, code),
+                CloseAction::EmitClosed,
+                "{code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn close_frames_report_remote_code_and_emit_closed_event() {
+        use super::{ConnectionEnd, DaveDispatcher, VoiceEvent, VoiceSessionCtx, handle_ws_msg};
+        use cantus_audio::{AudioPlayer, SharedAudioPlayer};
+        use parking_lot::Mutex;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicI64};
+        use tokio::sync::{mpsc, watch};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        let (player_events_tx, _player_events_rx) = mpsc::unbounded_channel();
+        let player: SharedAudioPlayer = Arc::new(Mutex::new(
+            AudioPlayer::new(
+                "session".into(),
+                "guild".into(),
+                Arc::new(HashMap::new()),
+                player_events_tx,
+                0,
+                0,
+            )
+            .unwrap(),
+        ));
+        let dave = Arc::new(Mutex::new(super::DaveManager::new(1, 42)));
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let dave_dispatch = DaveDispatcher {
+            tx: None,
+            dave: Arc::clone(&dave),
+            out_tx: out_tx.clone(),
+            guild_id: "guild".into(),
+        };
+        let connected = AtomicBool::new(false);
+        let speaking_active = Arc::new(AtomicBool::new(false));
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctx = VoiceSessionCtx {
+            session_id: "session",
+            guild_id: "guild",
+            player: &player,
+            dave: &dave,
+            dave_dispatch: &dave_dispatch,
+            connected: &connected,
+            speaking_active: &speaking_active,
+            out_tx: &out_tx,
+            events_tx: &events_tx,
+            shutdown_rx: &shutdown_rx,
+        };
+        let ping_ms = AtomicI64::new(-1);
+        let mut st = test_session_state(true, 0);
+
+        for code in [4022u16, 4006, 4014, 4015] {
+            let msg = WsMessage::Close(Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: "Call terminated.".into(),
+            }));
+            let end = handle_ws_msg(&ctx, &ping_ms, &mut st, Ok(msg)).await;
+            match end {
+                Some(ConnectionEnd::Closed {
+                    code: got,
+                    reason,
+                    by_remote,
+                }) => {
+                    assert_eq!(got, code);
+                    assert_eq!(reason, "Call terminated.");
+                    assert!(by_remote);
+                }
+                other => panic!("expected remote close for {code}, got {other:?}"),
+            }
+        }
+
+        let config = super::VoiceSessionConfig {
+            session_id: "session".into(),
+            guild_id: "guild".into(),
+            user_id: "1".into(),
+            voice_state: test_voice_state(),
+            player,
+            events_tx,
+            connected: Arc::new(AtomicBool::new(false)),
+            active: Arc::new(AtomicBool::new(false)),
+            ping_ms: Arc::new(AtomicI64::new(-1)),
+            shutdown_rx,
+        };
+        super::emit_websocket_closed(&config, 4022, "Call terminated.".into(), true);
+        match events_rx.try_recv().unwrap() {
+            VoiceEvent::WebSocketClosed {
+                session_id,
+                guild_id,
+                code,
+                reason,
+                by_remote,
+            } => {
+                assert_eq!(session_id, "session");
+                assert_eq!(guild_id, "guild");
+                assert_eq!(code, 4022);
+                assert_eq!(reason, "Call terminated.");
+                assert!(by_remote);
+            }
+            other @ VoiceEvent::Ready { .. } => {
+                panic!("expected WebSocketClosed, got {other:?}")
+            }
+        }
     }
 
     #[tokio::test]

@@ -109,6 +109,14 @@ pub(super) struct UpdatePlayerQuery {
     no_replace: bool,
 }
 
+fn is_duplicate_voice_update(
+    current: &VoiceState,
+    next: &VoiceState,
+    connection_active: bool,
+) -> bool {
+    current == next && connection_active
+}
+
 fn apply_player_sync_updates(
     state: &AppState,
     sess_arc: &Mutex<ClientSession>,
@@ -170,11 +178,13 @@ fn apply_player_sync_updates(
         gp.audio.lock().set_filters(filters.clone());
     }
     if let Omissible::Present(ref voice) = body.voice {
-        let same_voice = gp.voice_state == *voice
-            && gp
-                .voice_conn
+        let same_voice = is_duplicate_voice_update(
+            &gp.voice_state,
+            voice,
+            gp.voice_conn
                 .as_ref()
-                .is_some_and(VoiceConnection::is_active);
+                .is_some_and(VoiceConnection::is_active),
+        );
         tracing::debug!(
             guild_id = %guild_id,
             endpoint = %voice.endpoint,
@@ -628,4 +638,54 @@ pub fn destroy_player_state(
         }
     }
     Ok(destroyed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_duplicate_voice_update;
+    use cantus_protocol::VoiceState;
+
+    fn voice(
+        token: &str,
+        endpoint: &str,
+        session_id: &str,
+        channel_id: Option<&str>,
+    ) -> VoiceState {
+        VoiceState {
+            token: token.into(),
+            endpoint: endpoint.into(),
+            session_id: session_id.into(),
+            channel_id: channel_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn duplicate_voice_update_requires_matching_state_and_active_connection() {
+        let current = voice("token", "voice.example.com", "session", Some("42"));
+        let same = current.clone();
+
+        assert!(is_duplicate_voice_update(&current, &same, true));
+        assert!(!is_duplicate_voice_update(&current, &same, false));
+
+        assert!(!is_duplicate_voice_update(
+            &current,
+            &voice("other-token", "voice.example.com", "session", Some("42")),
+            true
+        ));
+        assert!(!is_duplicate_voice_update(
+            &current,
+            &voice("token", "other.example.com", "session", Some("42")),
+            true
+        ));
+        assert!(!is_duplicate_voice_update(
+            &current,
+            &voice("token", "voice.example.com", "other-session", Some("42")),
+            true
+        ));
+        assert!(!is_duplicate_voice_update(
+            &current,
+            &voice("token", "voice.example.com", "session", Some("43")),
+            true
+        ));
+    }
 }
